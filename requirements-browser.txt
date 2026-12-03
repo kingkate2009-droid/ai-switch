@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# Optional local browser regression fixtures. Browser check-in itself uses the
+# unpacked Chrome extension and does not require Playwright.
+playwright>=1.48,<2

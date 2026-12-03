@@ -19,12 +19,27 @@ esac
 
 echo "==> Building AI Switch v${VERSION} for ${OS}-${ARCH}"
 
-python3 -m pip install -q -r requirements.txt "pyinstaller>=6.0"
+PYTHON="${PYTHON:-python3}"
+if ! "$PYTHON" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))'; then
+  for candidate in python3.13 python3.12 python3.11 python3.10; do
+    if command -v "$candidate" >/dev/null 2>&1 && \
+       "$candidate" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))'; then
+      PYTHON="$candidate"
+      break
+    fi
+  done
+fi
+if ! "$PYTHON" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))'; then
+  echo "Python 3.10 or newer is required (set PYTHON to the desired interpreter)." >&2
+  exit 1
+fi
+
+"$PYTHON" -m pip install -q -r requirements.txt "pyinstaller>=6.0"
 
 # Clean previous
 rm -rf build dist packaging/dist
 
-python3 -m PyInstaller \
+"$PYTHON" -m PyInstaller \
   --noconfirm \
   --clean \
   --distpath "dist" \
@@ -58,6 +73,8 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp "$BIN" "$STAGE/"
 cp README.md LICENSE VERSION "$STAGE/" 2>/dev/null || true
+"$PYTHON" scripts/copy_package_docs.py "$STAGE"
+cp -R browser-extension "$STAGE/"
 # launcher helpers
 if [[ "$OS" == "windows" ]]; then
   cat > "$STAGE/start.bat" << 'BAT'

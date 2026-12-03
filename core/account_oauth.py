@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import logging
 import os
@@ -84,6 +85,12 @@ _SESSION_TTL = 10 * 60
 _sessions: dict = {}
 _sessions_lock = threading.RLock()
 _servers: dict = {}
+_token_refresh_flights_lock = threading.RLock()
+_token_refresh_flights: dict[tuple[str, str], dict] = {}
+_REFRESH_LEASE_TTL = 45.0
+_REFRESH_LEASE_WAIT = _TIMEOUT + 5.0
+_REFRESH_LEASE_POLL = 0.05
+_REFRESH_LEASE_HEARTBEAT = _REFRESH_LEASE_TTL / 3
 
 
 def _redirect_uri(provider: str) -> str:
@@ -135,7 +142,8 @@ def _decode_jwt(token: str) -> dict:
         return {}
     try:
         pad = "=" * (-len(parts[1]) % 4)
-        return json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8"))
+        body = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8"))
+        return body if isinstance(body, dict) else {}
     except Exception:
         return {}
 
@@ -144,7 +152,7 @@ def _jwt_exp_ms(token: str) -> Optional[int]:
     exp = _decode_jwt(token).get("exp")
     try:
         exp = int(exp)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return exp * 1000 if exp > 0 else None
 
@@ -173,7 +181,8 @@ def build_authorization_url(provider: str, state: str, code_verifier: str, redir
 
 
 def _parse_token_payload(provider: str, body: dict, redirect_uri: str = "") -> dict:
-    access = str(body.get("access_token") or "").strip()
+    access_token = body.get("access_token")
+    access = access_token.strip() if isinstance(access_token, str) else ""
     refresh = str(body.get("refresh_token") or "").strip()
     id_token = str(body.get("id_token") or "").strip()
     if not access:
@@ -181,9 +190,10 @@ def _parse_token_payload(provider: str, body: dict, redirect_uri: str = "") -> d
     expires_at = None
     expires_in = body.get("expires_in")
     try:
-        if expires_in:
-            expires_at = int(time.time() * 1000) + int(float(expires_in)) * 1000
-    except (TypeError, ValueError):
+        seconds = int(float(expires_in))
+        if not isinstance(expires_in, bool) and seconds > 0:
+            expires_at = int(time.time() * 1000) + seconds * 1000
+    except (TypeError, ValueError, OverflowError):
         expires_at = None
     if not expires_at:
         expires_at = _jwt_exp_ms(access)
@@ -230,18 +240,7 @@ def exchange_code(provider: str, code: str, code_verifier: str, redirect_uri: st
         data["client_secret"] = secret
     if provider == "claude":
         data["state"] = state
-    headers = {"Accept": "application/json"}
-    try:
-        if cfg["token_style"] == "json":
-            headers["Content-Type"] = "application/json"
-            r = _session().post(cfg["token_url"], json=data, headers=headers, timeout=_TIMEOUT)
-        else:
-            r = _session().post(cfg["token_url"], data=data, headers=headers, timeout=_TIMEOUT)
-    except Exception as e:
-        raise RuntimeError(f"换取令牌失败: {str(e)[:160]}")
-    if r.status_code != 200:
-        raise RuntimeError(f"换取令牌失败 HTTP {r.status_code}: {(r.text or '')[:200]}")
-    return _parse_token_payload(provider, r.json() or {}, redirect_uri)
+    return _request_tokens(provider, data, "换取令牌失败")
 
 
 def refresh_tokens(provider: str, refresh_token: str) -> dict:
@@ -256,48 +255,247 @@ def refresh_tokens(provider: str, refresh_token: str) -> dict:
     secret = _client_secret(cfg)
     if secret:
         data["client_secret"] = secret
-    headers = {"Accept": "application/json"}
-    if cfg["token_style"] == "json":
-        headers["Content-Type"] = "application/json"
-        r = _session().post(cfg["token_url"], json=data, headers=headers, timeout=_TIMEOUT)
-    else:
-        r = _session().post(cfg["token_url"], data=data, headers=headers, timeout=_TIMEOUT)
-    if r.status_code != 200:
-        raise RuntimeError(f"刷新令牌失败 HTTP {r.status_code}: {(r.text or '')[:200]}")
-    payload = _parse_token_payload(provider, r.json() or {})
+    payload = _request_tokens(provider, data, "刷新令牌失败")
     # refresh responses may omit refresh_token -> keep the old one
     if not payload.get("refresh_token"):
         payload["refresh_token"] = refresh_token
     return payload
 
 
+class _TokenRequestError(RuntimeError):
+    """A known-safe message assembled without provider-supplied text."""
+
+
+class _RefreshCoordinationError(RuntimeError):
+    """A local, non-provider diagnostic safe to expose to the account owner."""
+
+
+def _request_tokens(provider: str, data: dict, failure: str) -> dict:
+    cfg = PROVIDERS[provider]
+    encoding = "json" if cfg["token_style"] == "json" else "data"
+    with _session() as session:
+        try:
+            response = session.post(
+                cfg["token_url"], headers={"Accept": "application/json"},
+                timeout=_TIMEOUT, allow_redirects=False, **{encoding: data},
+            )
+        except requests.Timeout:
+            raise _TokenRequestError(f"{failure}：请求超时") from None
+        except requests.RequestException:
+            raise _TokenRequestError(f"{failure}：网络请求异常") from None
+        except Exception:
+            raise _TokenRequestError(f"{failure}：请求失败") from None
+        if response.status_code != 200:
+            code = _oauth_error_code(response)
+            detail = f" ({code})" if code else ""
+            raise _TokenRequestError(f"{failure} HTTP {response.status_code}{detail}")
+        try:
+            body = response.json()
+            if isinstance(body, dict):
+                return _parse_token_payload(provider, body)
+        except (TypeError, ValueError):
+            pass
+        raise _TokenRequestError(f"{failure}：端点返回无效响应")
+
+
+def _oauth_error_code(response) -> str:
+    """Return only recognized OAuth error codes, not arbitrary provider text."""
+    try:
+        body = response.json()
+    except Exception:
+        return ""
+    value = body.get("error") if isinstance(body, dict) else ""
+    if isinstance(value, dict):
+        value = value.get("code") or value.get("type")
+    return value if isinstance(value, str) and value in (
+        "invalid_grant", "invalid_client", "invalid_request", "unauthorized_client",
+        "unsupported_grant_type", "invalid_scope", "server_error", "temporarily_unavailable",
+    ) else ""
+
+
+def _token_expiry_ms(account: dict) -> int:
+    try:
+        return int(account.get("expires_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _token_is_fresh(account: dict, skew_ms: int) -> bool:
+    return bool(account.get("access_token")) and (
+        _token_expiry_ms(account) - skew_ms > int(time.time() * 1000)
+    )
+
+
+def _refresh_lease_key(provider: str, account_id: str) -> str:
+    # Do not put an email, account id, or token into the shared lease table.
+    digest = hashlib.sha256(f"{provider}:{account_id}".encode("utf-8")).hexdigest()
+    return f"oauth-refresh:{digest}"
+
+
+def _claim_refresh_lease(account: dict, provider: str, account_id: str, skew_ms: int):
+    """Wait for another process' refresh or atomically become the refresher.
+
+    Returns ``(account, owns_lease, owner_token)``. A refreshed account is
+    returned with ``owns_lease=False``; callers must not submit a second token
+    request. The owner token is needed only for a compare-owner release.
+    Storage failures are fail-closed rather than falling back to an
+    uncoordinated provider request.
+    """
+    from core import accounts as acc_store
+    from core import data as storage
+
+    lease_key = _refresh_lease_key(provider, account_id)
+    owner = secrets.token_urlsafe(18)
+    deadline = time.monotonic() + _REFRESH_LEASE_WAIT
+    while True:
+        current = acc_store.get_account(account_id)
+        if not current or current.get("provider") != provider:
+            raise _RefreshCoordinationError("账号不存在或类型已改变")
+        if _token_is_fresh(current, skew_ms):
+            return current, False, ""
+        try:
+            claimed = storage.acquire_account_refresh_lease(
+                lease_key, owner, _REFRESH_LEASE_TTL,
+            )
+        except Exception:
+            raise _RefreshCoordinationError("刷新租约不可用") from None
+        if claimed:
+            # A previous process may have committed just before our claim.
+            current = acc_store.get_account(account_id)
+            if not current or current.get("provider") != provider:
+                storage.release_account_refresh_lease(lease_key, owner)
+                raise _RefreshCoordinationError("账号不存在或类型已改变")
+            if _token_is_fresh(current, skew_ms):
+                storage.release_account_refresh_lease(lease_key, owner)
+                return current, False, ""
+            return current, True, owner
+        if time.monotonic() >= deadline:
+            raise _RefreshCoordinationError("账号刷新等待其他进程超时")
+        time.sleep(_REFRESH_LEASE_POLL)
+
+
+def _start_refresh_lease_heartbeat(lease_key: str, owner: str):
+    """Renew an active lease while a bounded provider request is in flight."""
+    from core import data as storage
+
+    stopped = threading.Event()
+    lost = threading.Event()
+
+    def maintain():
+        while not stopped.wait(_REFRESH_LEASE_HEARTBEAT):
+            try:
+                if not storage.renew_account_refresh_lease(
+                    lease_key, owner, _REFRESH_LEASE_TTL,
+                ):
+                    lost.set()
+                    return
+            except Exception:
+                # If renewal cannot be confirmed, final persistence remains
+                # fenced by the same lease row and therefore fails closed.
+                lost.set()
+                return
+
+    thread = threading.Thread(target=maintain, name="oauth-refresh-lease", daemon=True)
+    thread.start()
+    return stopped, lost, thread
+
+
 def ensure_fresh_token(account: dict, skew_ms: int = 60_000) -> Optional[dict]:
-    """Refresh the stored access token if it is missing/expired. Returns the
-    updated account dict, or None if nothing changed."""
+    """Refresh an expiring token with per-account single-flight coordination.
+
+    Concurrent callers wait for the first refresh, then reuse its persisted
+    account result instead of submitting the same refresh token again. A later,
+    sequential call still checks expiry and is never served from a stale cache.
+    """
     from core import accounts as acc_store
 
+    account_id = str(account.get("id") or "").strip()
     provider = str(account.get("provider") or "").lower()
-    refresh = str(account.get("refresh_token") or "").strip()
-    if not refresh or provider not in PROVIDERS:
+    if not account_id or provider not in PROVIDERS:
         return None
-    exp = account.get("expires_at")
+    flight_key = (provider, account_id)
+    with _token_refresh_flights_lock:
+        flight = _token_refresh_flights.get(flight_key)
+        owner = flight is None
+        if owner:
+            current = acc_store.get_account(account_id)
+            if not current or current.get("provider") != provider:
+                return None
+            if (_token_expiry_ms(current) - skew_ms > int(time.time() * 1000)
+                    and current.get("access_token")):
+                return current if current.get("access_token") != account.get("access_token") else None
+            if not current.get("refresh_token"):
+                return None
+            flight = {"event": threading.Event(), "result": None, "error": ""}
+            _token_refresh_flights[flight_key] = flight
+    if not owner:
+        flight["event"].wait()
+        if flight["error"]:
+            raise RuntimeError(flight["error"])
+        return dict(flight["result"]) if isinstance(flight["result"], dict) else None
+
+    result = None
+    current = None
+    lease_key = ""
+    lease_owner = ""
+    lease_owned = False
+    lease_heartbeat = None
+    error = ""
     try:
-        exp_ms = int(exp)
-    except (TypeError, ValueError):
-        exp_ms = 0
-    now_ms = int(time.time() * 1000)
-    if exp_ms and exp_ms - skew_ms > now_ms:
-        return None
-    payload = refresh_tokens(provider, refresh)
-    updated = acc_store.update_account(str(account.get("id")), **{
-        k: payload.get(k) for k in (
-            "access_token", "refresh_token", "id_token", "expires_at",
-            "account_id", "plan_type", "email",
-        ) if payload.get(k)
-    })
-    if updated:
-        acc_store.update_account(str(account.get("id")), last_refresh_at=_now_iso(), last_error="")
-    return updated
+        current, lease_owned, lease_owner = _claim_refresh_lease(account, provider, account_id, skew_ms)
+        if not lease_owned:
+            result = current
+            return result
+        lease_key = _refresh_lease_key(provider, account_id)
+        lease_heartbeat = _start_refresh_lease_heartbeat(lease_key, lease_owner)
+        payload = refresh_tokens(provider, current["refresh_token"])
+        lease_heartbeat[0].set()
+        lease_heartbeat[2].join(timeout=1)
+        if lease_heartbeat[1].is_set():
+            raise _RefreshCoordinationError("刷新租约已失效，未保存刷新结果")
+        fields = {
+            field: payload.get(field)
+            for field in ("access_token", "refresh_token", "id_token", "account_id", "plan_type", "email")
+            if payload.get(field) not in (None, "")
+        }
+        fields.update(expires_at=payload.get("expires_at"), last_refresh_at=_now_iso(), last_error="")
+        result = acc_store.update_account_after_refresh(
+            current, refresh_lease=(lease_key, lease_owner), **fields,
+        )
+        if not result:
+            from core import data as storage
+            if not storage.account_refresh_lease_is_current(lease_key, lease_owner):
+                raise _RefreshCoordinationError("刷新租约已失效，未保存刷新结果")
+            raise _RefreshCoordinationError("账号凭证在刷新期间已变更或删除")
+        return result
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, (_TokenRequestError, _RefreshCoordinationError)) else "令牌刷新失败"
+        if lease_heartbeat is not None:
+            lease_heartbeat[0].set()
+            lease_heartbeat[2].join(timeout=1)
+        if current is not None and lease_owned:
+            try:
+                acc_store.update_account_after_refresh(
+                    current, refresh_lease=(lease_key, lease_owner), last_error=error,
+                )
+            except Exception:
+                log.warning("could not persist token refresh failure for account %s", account_id)
+        raise RuntimeError(error) from None
+    finally:
+        if lease_heartbeat is not None:
+            lease_heartbeat[0].set()
+            lease_heartbeat[2].join(timeout=1)
+        if lease_owned:
+            try:
+                from core import data as storage
+                storage.release_account_refresh_lease(lease_key, lease_owner)
+            except Exception:
+                log.warning("could not release token refresh lease for account %s", account_id)
+        with _token_refresh_flights_lock:
+            flight["result"] = dict(result) if isinstance(result, dict) else None
+            flight["error"] = error
+            _token_refresh_flights.pop(flight_key, None)
+            flight["event"].set()
 
 
 def _now_iso() -> str:
@@ -314,31 +512,77 @@ class _CallbackHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
-        parsed = urlparse(self.path)
-        params = parse_qs(parsed.query)
+        try:
+            parsed = urlparse(self.path)
+            params = parse_qs(parsed.query, max_num_fields=16)
+        except (TypeError, ValueError):
+            self._respond(400, "授权回调参数无效")
+            return
         code = (params.get("code") or [""])[0]
         state = (params.get("state") or [""])[0]
         error = (params.get("error") or [""])[0]
-        result = self.server.oauth_result  # type: ignore[attr-defined]
+        if len(code) > 8192 or len(state) > 256 or len(error) > 128:
+            self._respond(400, "授权回调参数超出限制")
+            return
+        result = self._session_for_callback(state)
+        if result is None:
+            self._respond(400, "授权回调状态无效、已过期或已处理")
+            return
         provider = result.get("provider")
         redirect_uri = result.get("redirect_uri")
 
-        if error:
-            self._finish(result, False, f"授权被拒绝: {error}")
+        if parsed.path != urlparse(redirect_uri or "").path:
+            self._respond(404, "回调路径不存在")
             return
-        if not code or not state:
-            self._respond(400, "缺少 code / state")
+        if any(len(params.get(key, [])) > 1 for key in ("code", "state", "error")) or (code and error):
+            self._respond(400, "授权回调参数无效")
+            return
+        if not code and not error:
+            self._respond(400, "缺少授权结果")
+            return
+        if not self._claim_callback(result, state):
+            self._respond(400, "授权回调状态无效、已过期或已处理")
+            return
+        if error:
+            safe_error = error if error in ("access_denied", "temporarily_unavailable", "server_error") else "authorization_failed"
+            self._finish(result, False, f"授权被拒绝: {safe_error}")
             return
         try:
             fields = exchange_code(provider, code, result["code_verifier"], redirect_uri, state)
             from core import accounts as acc_store
             saved = acc_store.add_account(fields)
-            self._finish(result, True, account_id=str(saved["account"].get("id")), created=saved.get("created"))
+            self._finish(
+                result, True, "登录成功",
+                account_id=str(saved["account"].get("id")), created=saved.get("created"),
+            )
         except Exception as e:
-            log.exception("oauth callback exchange failed")
-            self._finish(result, False, str(e))
+            log.warning("oauth callback failed (%s)", type(e).__name__)
+            self._finish(result, False, str(e) if isinstance(e, _TokenRequestError) else "授权回调处理失败，请重新登录")
 
-    def _finish(self, result, ok, message, **extra):
+    def _session_for_callback(self, state: str) -> Optional[dict]:
+        with _sessions_lock:
+            _prune_sessions()
+            result = _sessions.get(state)
+            if not isinstance(result, dict):
+                return None
+            if result.get("provider") != getattr(self.server, "oauth_provider", result.get("provider")):
+                return None
+            return result
+
+    def _claim_callback(self, result: dict, state: str) -> bool:
+        with _sessions_lock:
+            _prune_sessions()
+            session_state = str(result.get("state") or "")
+            if not state or not secrets.compare_digest(session_state.encode("utf-8"), state.encode("utf-8")):
+                return False
+            if _sessions.get(session_state) is not result:
+                return False
+            if result.get("status") != "pending" or result.get("callback_claimed"):
+                return False
+            result["callback_claimed"] = True
+            return True
+
+    def _finish(self, result, ok, message="", **extra):
         with _sessions_lock:
             result["status"] = "success" if ok else "error"
             result["error"] = "" if ok else message
@@ -361,7 +605,7 @@ def _result_page(ok: bool, message: str) -> str:
     color = "#16846b" if ok else "#c2414b"
     return f"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <title>{title}</title></head><body style="font-family:system-ui;text-align:center;padding:64px">
-<h1 style="color:{color}">{title}</h1><p>{message}</p>
+<h1 style="color:{color}">{title}</h1><p>{html.escape(str(message), quote=True)}</p>
 <p style="color:#7b8494">可以关闭此页面并返回 AI Switch。</p></body></html>"""
 
 
@@ -369,10 +613,9 @@ def _ensure_server(provider: str, result: dict) -> None:
     port = PROVIDERS[provider]["port"]
     srv = _servers.get(port)
     if srv is not None:
-        srv.oauth_result = result  # type: ignore[attr-defined]
         return
     server = ThreadingHTTPServer(("127.0.0.1", port), _CallbackHandler)
-    server.oauth_result = result  # type: ignore[attr-defined]
+    server.oauth_provider = provider  # type: ignore[attr-defined]
     server.daemon_threads = True
     t = threading.Thread(target=server.serve_forever, daemon=True, name=f"oauth-{provider}")
     t.start()
@@ -385,6 +628,8 @@ def start_login(provider: str) -> dict:
     provider = str(provider or "").lower()
     if provider not in PROVIDERS:
         raise ValueError(f"{provider} 不支持浏览器登录，请改用导入")
+    if not supports_login(provider):
+        raise ValueError(f"{provider} 登录配置未就绪，请改用导入")
     state = secrets.token_urlsafe(24)
     verifier = _make_verifier()
     redirect_uri = _redirect_uri(provider)
@@ -401,13 +646,12 @@ def start_login(provider: str) -> dict:
     with _sessions_lock:
         _prune_sessions()
         _sessions[state] = result
-    try:
-        _ensure_server(provider, result)
-    except OSError as e:
-        with _sessions_lock:
+        try:
+            _ensure_server(provider, result)
+        except OSError as e:
             result["status"] = "error"
             result["error"] = f"无法监听本地回调端口 {PROVIDERS[provider]['port']}: {e}"
-        raise RuntimeError(result["error"])
+            raise RuntimeError(result["error"])
     return {
         "provider": provider,
         "state": state,
@@ -440,7 +684,7 @@ def _prune_sessions() -> None:
             created = _sessions[key].get("created_at")
             import datetime as _dt
             ts = _dt.datetime.fromisoformat(created).timestamp()
-            if now - ts > _SESSION_TTL:
+            if now - ts >= _SESSION_TTL or ts > now:
                 _sessions.pop(key, None)
         except Exception:
-            continue
+            _sessions.pop(key, None)

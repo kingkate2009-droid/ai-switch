@@ -4,7 +4,9 @@ Accounts are the *login* identities (Codex `auth.json`, Claude Code OAuth,
 Gemini CLI OAuth, Grok SSO). They are NOT `sk-` API keys and live in their own
 file so they can be managed, refreshed and quota-checked independently.
 
-Storage: ``~/.ai-switch/accounts.json`` ::
+Primary storage: the SQLite ``app_state`` key ``accounts``. The legacy
+``~/.ai-switch/accounts.json`` is read only when that key has not been created,
+then imported on normal (migrating) account access ::
 
     {"accounts": [ {account}, ... ]}
 
@@ -12,15 +14,17 @@ Secrets are never returned to the client; callers use :func:`public_view`.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
-from core.data import load_kv_payload, save_kv_payload
+from core.data import compare_and_swap_kv_payload, load_kv_payload, save_kv_payload
 
 log = logging.getLogger(__name__)
 
@@ -78,7 +82,7 @@ def _ensure_dir() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _load() -> dict:
+def _load(*, migrate: bool = True) -> dict:
     try:
         data = load_kv_payload("accounts")
         if data is None:
@@ -87,7 +91,8 @@ def _load() -> dict:
                 try:
                     with open(ACCOUNTS_PATH, "r", encoding="utf-8") as f:
                         data = json.load(f)
-                    save_kv_payload("accounts", data if isinstance(data, dict) else {"accounts": []})
+                    if migrate:
+                        save_kv_payload("accounts", data if isinstance(data, dict) else {"accounts": []})
                 except Exception:
                     data = {"accounts": []}
             else:
@@ -160,9 +165,9 @@ def _secret_identity(account: dict) -> tuple:
 
 # ── CRUD ───────────────────────────────────────────────────────────
 
-def list_accounts(provider: str = "") -> list:
+def list_accounts(provider: str = "", *, migrate: bool = True) -> list:
     with _ACCOUNTS_LOCK:
-        accounts = _load().get("accounts", [])
+        accounts = _load(migrate=migrate).get("accounts", [])
     if provider:
         want = _norm_provider(provider)
         accounts = [a for a in accounts if _norm_provider(a.get("provider")) == want]
@@ -280,16 +285,41 @@ def add_account(fields: dict, *, dedupe: bool = True) -> dict:
 
 
 def update_account(account_id: str, **fields) -> Optional[dict]:
+    return _update_account(account_id, fields)
+
+
+def update_account_after_refresh(account: dict, *, refresh_lease: Optional[tuple[str, str]] = None, **fields) -> Optional[dict]:
+    """Do not commit a refresh over credentials changed during the request."""
+    keys = ("created_at", "provider", "account_id", "access_token", "refresh_token", "id_token", "expires_at")
+    expected = {key: account.get(key) for key in keys}
+    return _update_account(str(account["id"]), fields, expected=expected, refresh_lease=refresh_lease)
+
+
+def _update_account(account_id: str, fields: dict, *, expected: Optional[dict] = None,
+                    refresh_lease: Optional[tuple[str, str]] = None) -> Optional[dict]:
     with _ACCOUNTS_LOCK:
-        data = _load()
+        original_data = _load()
+        data = copy.deepcopy(original_data)
         for a in data.get("accounts", []):
             if str(a.get("id")) != str(account_id):
                 continue
+            if expected is not None and any(a.get(k) != v for k, v in expected.items()):
+                return None
             for k, v in fields.items():
                 if k in _ALLOWED_FIELDS:
                     a[k] = v
             a["updated_at"] = _now_iso()
-            _save(data)
+            if expected is not None:
+                # Refreshes may run in separate app processes. Compare and
+                # replace the whole accounts KV row atomically so a stale
+                # refresh cannot overwrite an import/update committed after
+                # this process read the account.
+                if not compare_and_swap_kv_payload(
+                    "accounts", original_data, data, refresh_lease=refresh_lease,
+                ):
+                    return None
+            else:
+                _save(data)
             return a
     return None
 
@@ -316,6 +346,39 @@ def _mask(value: str) -> str:
     return v[:6] + "…" + v[-4:]
 
 
+def _redact_diagnostic(value: object) -> str:
+    """Return bounded quota diagnostics without credential-shaped values."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"(?i)(bearer\s+)[^\s,;]+", r"\1[redacted]", text)
+    text = re.sub(r"(?i)((?:access|refresh|id|sso)[_-]?token\s*[:=]\s*)[^\s,;]+", r"\1[redacted]", text)
+    return text[:160]
+
+
+def _public_quota(quota: object) -> object:
+    """Keep quota data useful while treating provider diagnostics as untrusted."""
+    if not isinstance(quota, dict):
+        return quota
+    safe = dict(quota)
+    for field in ("lastError", "providerMessage"):
+        if field in safe:
+            safe[field] = _redact_diagnostic(safe[field])
+    windows = safe.get("windows")
+    if isinstance(windows, dict):
+        safe_windows = {}
+        for name, window in windows.items():
+            if not isinstance(window, dict):
+                safe_windows[name] = window
+                continue
+            safe_window = dict(window)
+            if "message" in safe_window:
+                safe_window["message"] = _redact_diagnostic(safe_window["message"])
+            safe_windows[name] = safe_window
+        safe["windows"] = safe_windows
+    return safe
+
+
 def _expiry_state(account: dict) -> str:
     exp = account.get("expires_at")
     try:
@@ -335,6 +398,8 @@ def _expiry_state(account: dict) -> str:
 def public_view(account: dict) -> dict:
     """Secret-free representation for the UI/API."""
     out = {k: v for k, v in account.items() if k not in SECRET_FIELDS}
+    if "quota" in out:
+        out["quota"] = _public_quota(out["quota"])
     out["provider_label"] = PROVIDER_LABELS.get(_norm_provider(account.get("provider")), account.get("provider"))
     out["has_access_token"] = bool(_norm_secret(account.get("access_token")))
     out["has_refresh_token"] = bool(_norm_secret(account.get("refresh_token")))

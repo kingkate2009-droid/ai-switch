@@ -5,7 +5,7 @@ from pathlib import Path
 
 import yaml
 
-from backends.base import BackendAdapter, home_config_dir
+from backends.base import BackendAdapter, home_config_dir, is_windows
 
 
 class GooseAdapter(BackendAdapter):
@@ -14,7 +14,11 @@ class GooseAdapter(BackendAdapter):
 
     @property
     def _config_dir(self) -> Path:
-        # macOS/Linux: ~/.config/goose  Windows: %APPDATA%\goose
+        root = Path(os.environ.get('GOOSE_PATH_ROOT', ''))
+        if root.is_absolute():
+            return root / 'config'
+        if is_windows():
+            return home_config_dir('Block', 'goose', 'config')
         return home_config_dir("goose")
 
     @property
@@ -87,6 +91,9 @@ class GooseAdapter(BackendAdapter):
         self._save_secrets(secrets)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_vendors
         slot_providers = {}
         for v in get_vendors():

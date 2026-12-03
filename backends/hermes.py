@@ -40,6 +40,7 @@ class HermesAdapter(BackendAdapter):
         with open(self._env_path, "w") as f:
             for k, v in env.items():
                 f.write(f'{k}="{v}"\n')
+        os.chmod(self._env_path, 0o600)
 
     def _load_config(self) -> dict:
         if self._config_path.exists() and yaml:
@@ -84,6 +85,9 @@ class HermesAdapter(BackendAdapter):
         self._save_env(env)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         env = self._load_env()
         env_map = {
             "openai": "OPENAI_API_KEY",
@@ -105,8 +109,7 @@ class HermesAdapter(BackendAdapter):
         for slot, providers in slot_providers.items():
             selected = self.pick_syncable_key(providers=providers, match_endpoint=False)
             if selected:
-                from core.data import get_enabled_models
-                if selected[1].get("models") and not self.filter_model_ids(selected[0], selected[1], get_enabled_models(selected[1])):
+                if selected[1].get("models") and not self.models_for_sync(selected[0], selected[1]):
                     env.pop(slot, None)
                     continue
                 env[slot] = selected[1]["api_key"]

@@ -1,0 +1,150 @@
+{
+  "verified_on": "2026-11-27",
+  "fx": {
+    "source": "https://www.boc.cn/sourcedb/whpj/index.html",
+    "verified_at": "2026-11-27 22:51:36 Asia/Shanghai",
+    "method": "Bank of China reference conversion rate: USD 100 = CNY 670.75",
+    "cny_per_usd": 6.7075
+  },
+  "providers": [
+    {
+      "name": "OpenAI API",
+      "url": "https://developers.openai.com/api/docs/pricing.md",
+      "region": "API list price, USD; standard, short-context input/output. Cached input, batch, tools and long-context premiums are excluded.",
+      "currency": "USD", "tier": "Standard; short-context input and output per 1M tokens where tiered (see source for threshold)",
+      "models": {
+        "gpt-6.2-astra": [8, 40], "gpt-6.2-sol": [2, 10], "gpt-6-astra": [10, 50],
+        "gpt-6.1-sol": [2, 10], "gpt-6.1-terra": [1, 5], "gpt-6-luna": [0.1, 0.5], "gpt-6-sol": [2, 10],
+        "gpt-5.6-sol": [4, 20], "gpt-5.6-terra": [2, 12], "gpt-5.6-luna": [0.2, 1.2],
+        "gpt-5.5": [5, 30], "gpt-5.5-pro": [30, 180], "gpt-5.3-codex": [1.75, 14], "gpt-5.2-codex": [1.75, 14],
+        "gpt-5.4": [2.5, 15], "gpt-5.4-pro": [30, 180], "gpt-5.4-mini": [0.75, 4.5], "gpt-5.4-nano": [0.2, 1.25],
+        "gpt-5.2": [1.75, 14], "gpt-5.2-pro": [21, 168], "gpt-5.1": [1.25, 10], "gpt-5": [1.25, 10],
+        "gpt-5-mini": [0.25, 2], "gpt-5-nano": [0.05, 0.4], "gpt-5-pro": [15, 120],
+        "gpt-4.1": [2, 8], "gpt-4.1-mini": [0.4, 1.6], "gpt-4.1-nano": [0.1, 0.4],
+        "gpt-4o": [2.5, 10], "gpt-4o-mini": [0.15, 0.6], "o3": [2, 8], "o3-pro": [20, 80],
+        "o4-mini": [1.1, 4.4], "o1": [15, 60], "o1-mini": [1.1, 4.4]
+      }
+    },
+    {
+      "name": "Anthropic Claude API",
+      "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "region": "API list price, USD; standard base tier. Cache reads/writes and long-context premiums excluded.",
+      "currency": "USD", "tier": "Standard base input/output per 1M tokens",
+      "models": {
+        "claude-fable-5-2": [8, 40], "claude-mythos-5-2": [8, 40], "claude-fable-5-1": [10, 50], "claude-mythos-5-1": [10, 50],
+        "claude-fable-5": [10, 50], "claude-mythos-5": [10, 50], "claude-opus-5-5": [4, 20], "claude-opus-5": [5, 25],
+        "claude-opus-4-8": [5, 25], "claude-opus-4-7": [5, 25], "claude-opus-4-6": [5, 25], "claude-opus-4-5": [5, 25],
+        "claude-sonnet-5-5": [2, 10], "claude-sonnet-5": [2, 10], "claude-sonnet-4-6": [3, 15], "claude-sonnet-4-5": [3, 15],
+        "claude-haiku-5-5": [0.1, 0.5, "prompt <=100K tokens; over 100K costs more"], "claude-haiku-4-5": [1, 5]
+      }
+    },
+    {
+      "name": "Google Gemini Developer API",
+      "url": "https://ai.google.dev/gemini-api/docs/pricing",
+      "region": "Google AI Studio Developer API, USD; paid standard text input/output. Modality and context tiers vary; cache/tools excluded.",
+      "currency": "USD", "tier": "Paid standard text input/output per 1M tokens; modality/context-specific rates may differ",
+      "models": {
+        "gemini-4-carbon": [2, 10, "promotional rate through 2026-11-30; regular rate doubles 2026-12-01"],
+        "gemini-4-argon": [2, 10, "promotional rate through 2026-11-30; USD 4 / 20 starting 2026-12-01"],
+        "gemini-4-neon": [3, 15], "gemini-4-hydrogen": [1.5, 7.5],
+        "gemini-3.8-flash": [0.75, 3.75, "promotional rate through 2026-12-31; regular rate doubles 2027-01-01"],
+        "gemini-3.6-flash": [0.75, 3.75, "promotional rate through 2026-12-31; regular rate doubles 2027-01-01"],
+        "gemini-3.5-flash-lite": [0.3, 2.5], "gemini-3.1-flash-lite": [0.25, 1.5],
+        "gemini-3.1-pro-preview": [2, 12, "prompts <=200K; >200K has higher rates"],
+        "gemini-3-flash-preview": [0.5, 3], "gemini-2.5-flash": [0.3, 2.5], "gemini-2.5-flash-lite": [0.1, 0.4], "gemini-2.5-pro": [1.25, 10, "prompts <=200K; >200K has higher rates"]
+      }
+    },
+    {
+      "name": "xAI API",
+      "url": "https://docs.x.ai/developers/pricing",
+      "region": "Global endpoint list price, USD. US regional surcharge, cached input and long-context premium excluded.",
+      "currency": "USD", "tier": "Standard prompt <200K tokens, text API per 1M tokens",
+      "models": {
+        "grok-4.7": [2, 6], "grok-4.6": [2, 6], "grok-4.5": [2, 6], "grok-4.3": [1.25, 2.5], "grok-build-0.1": [1, 2],
+        "grok-4.20-0309-reasoning": [1.25, 2.5], "grok-4.20-0309-non-reasoning": [1.25, 2.5], "grok-4.20-multi-agent-0309": [1.25, 2.5]
+      }
+    },
+    {
+      "name": "DeepSeek API",
+      "url": "https://api-docs.deepseek.com/quick_start/pricing",
+      "region": "Official API USD; conservative peak cache-miss/input-output rate. Off-peak is half by UTC weekday/time and Chinese holidays; cache-hit rates are separate.",
+      "currency": "USD", "tier": "Peak cache-miss input and output per 1M tokens; conservative estimate, off-peak 50% lower",
+      "models": {"deepseek-flash": [0.3, 1.2], "deepseek-v4-pro": [1.32, 3.96], "deepseek-v4-flash": [0.3, 1.2]}
+    },
+    {
+      "name": "QwenCloud",
+      "url": "https://docs.qwencloud.com/developer-guides/getting-started/model-prices",
+      "region": "International deployment, Singapore list pricing, USD; thinking/output mode selection and cache discounts may change rates.",
+      "currency": "USD", "tier": "International/Singapore per 1M tokens; base listed input/output",
+      "models": {
+        "qwen4-max": [1.5, 4.5], "qwen3.8-max": [2, 6], "qwen3.7-max": [2.5, 7.5], "qwen3.7-max-2026-06-08": [2.5, 7.5],
+        "qwen3.7-plus": [0.4, 1.6], "qwen3.6-plus": [0.5, 3], "qwen3.5-plus": [0.4, 2.4],
+        "qwen3.8-flash": [0.15, 0.47], "qwen3.7-flash": [0.03, 0.13], "qwen3.6-flash": [0.25, 1.5],
+        "qwen3.5-flash": [0.1, 0.4], "qwen-max": [1.6, 6.4], "qwen-plus": [0.4, 1.2], "qwen-flash": [0.05, 0.4]
+      }
+    },
+    {
+      "name": "智谱 BigModel",
+      "url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
+      "region": "China mainland list price converted from CNY to USD using the dated Bank of China reference rate; input <32K base tier where tiered.",
+      "currency": "CNY", "tier": "Mainland CNY / 1M tokens converted to USD; base input-context tier; cache excluded",
+      "models": {
+        "glm-5.3": [8, 28], "glm-5.3-flash": [0.8, 2.8], "glm-5.3-flashx": [2, 7], "glm-5.2": [8, 28],
+        "glm-5.1": [6, 24, "input <32K; >=32K input rate is CNY 8"], "glm-5-turbo": [5, 22, "input <32K; >=32K input rate is CNY 7"],
+        "glm-5": [4, 18, "input <32K; >=32K input rate is CNY 6"], "glm-4.7": [2, 8, "input <32K and output <200 tokens"],
+        "glm-4.5-air": [0.8, 2, "input <32K and output <200 tokens"], "glm-4.7-flashx": [0.5, 3], "glm-4.5": [0.5, 2]
+      }
+    },
+    {
+      "name": "Volcengine Ark / Doubao",
+      "url": "https://docs.volcengine.com/docs/82379/1544106?lang=zh",
+      "region": "China mainland standard online inference, CNY converted to USD using dated Bank of China reference rate; input <1M for pro, <256K turbo.",
+      "currency": "CNY", "tier": "Mainland standard online inference, CNY / 1M tokens converted to USD; cache and modality surcharges excluded",
+      "models": {
+        "doubao-seed-evolving": [6, 30], "doubao-seed-2.1-pro": [6, 30], "doubao-seed-2.1-lite": [0.8, 2.7], "doubao-seed-2.1-turbo": [3, 15],
+        "doubao-seed-2-1-pro-260915": [6, 30], "doubao-seed-2-1-pro-260628": [6, 30], "doubao-seed-2-1-lite-260915": [0.8, 2.7], "doubao-seed-2-1-turbo-260628": [3, 15],
+        "doubao-seed-2-0-pro": [3.2, 16, "input <=32K; higher context tiers cost more"]
+      }
+    },
+    {
+      "name": "MiniMax API",
+      "url": "https://platform.minimax.io/docs/pricing/overview",
+      "region": "API USD standard tier; MiniMax-M3 base tier <=512K. Cache reads, priority tier and >512K context excluded.",
+      "currency": "USD", "tier": "Standard API per 1M tokens; M3 input <=512K, active standard tier",
+      "models": {"minimax-m3.1-flash": [0.15, 0.6], "minimax-m3": [0.3, 1.2]}
+    },
+    {
+      "name": "Moonshot Kimi API",
+      "url": "https://platform.kimi.ai/docs/pricing/chat",
+      "region": "API USD list price, standard 1M-context tier; cache reads/writes excluded.",
+      "currency": "USD", "tier": "Standard input/output per 1M tokens; cache excluded",
+      "models": {"kimi-k3.1-pro": [2, 10], "kimi-k3.1-pro-highspeed": [4, 20], "kimi-k3": [3, 15]}
+    },
+    {
+      "name": "Xiaomi MiMo API",
+      "url": "https://mimo.mi.com/docs/en-US/pricing",
+      "verified_on": "2026-11-18",
+      "region": "Overseas USD pay-as-you-go API; cache-hit rates excluded.",
+      "currency": "USD", "tier": "Overseas real-time API, cache-miss input/output per 1M tokens; cache hit much cheaper",
+      "models": {"mimo-v2.6-pro": [0.435, 0.87], "mimo-v2.6-flash": [0.14, 0.28], "mimo-v2.6-pro-ultraspeed": [4.35, 8.7]}
+    },
+    {
+      "name": "腾讯混元 TokenHub",
+      "url": "https://cloud.tencent.com/document/product/1823/130055",
+      "region": "Guangzhou, China. Undiscounted list price; temporary Hy4 and Hy4 Flash discounts are not applied.",
+      "currency": "CNY", "tier": "Standard online text inference, afterpay, CNY per 1M tokens before conversion",
+      "models": {
+        "hy4": [6, 18], "hy4-preview": [6, 18], "hy4-flash": [0.5, 2], "hy3": [1, 4],
+        "hy-mt2-pro": [0.5, 2], "hy-mt2-plus": [0.5, 2], "hy-mt2-lite": [0.3, 1.2],
+        "hunyuan-role-latest": [2.4, 9.6], "hy-role": [2.4, 9.6]
+      }
+    },
+    {
+      "name": "百度千帆国际",
+      "url": "https://intl.cloud.baidu.com/zh/doc/qianfan/s/Jm8r1826a-intl",
+      "region": "Baidu AI Cloud international endpoint; USD list price.",
+      "currency": "USD", "tier": "Standard online text inference, input/output per 1M tokens",
+      "models": {"ernie-5.0": [1.4, 5.6]}
+    }
+  ]
+}

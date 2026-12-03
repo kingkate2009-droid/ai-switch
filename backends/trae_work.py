@@ -450,9 +450,7 @@ class TraeWorkAdapter(BackendAdapter):
         )
         models = self._load_models()
         managed = sum(1 for m in models if str(m.get("id") or "").startswith(_MANAGED_PREFIX))
-        msg = f"{managed} managed model(s)"
-        if not det.get("running"):
-            msg = msg + "; open Settings > Models to import custom endpoints if needed"
+        msg = f"{managed} AI Switch model list entries; configure custom models manually in Settings > Models"
         paths = self._models_paths()
         return status_from_detect(
             det,

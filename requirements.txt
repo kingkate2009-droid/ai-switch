@@ -1,5 +1,11 @@
-flask>=3.0
+flask>=3.1
+python-docx>=1,<2
+reportlab>=4,<5
+lxml>=5.0
 requests>=2.31
 json5>=0.9
 PyYAML>=6.0
+ruamel.yaml>=0.18,<1
+tomlkit>=0.13,<1
 tomli>=2.0; python_version < "3.11"
+tzdata>=2024.1

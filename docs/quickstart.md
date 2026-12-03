@@ -10,7 +10,7 @@ python3 run.py
 # 浏览器打开 http://127.0.0.1:8787
 ```
 
-数据目录：`~/.ai-switch/`（`data.json` 配置，`usage.json` 用量）。
+推荐 Python 3.11+。数据目录：`~/.ai-switch/`，主配置及 KV 状态保存在 `ai-switch.db`；旧 JSON 可能作为迁移来源保留。升级前请备份整个目录，不能只备份旧的 `data.json`。
 
 ## 2. 四步闭环（Dashboard 会引导）
 
@@ -20,6 +20,8 @@ python3 run.py
 | ② 健康检测 | **全部检测** 或单 Key「检测」 | 至少 1 把 Key 显示正常 |
 | ③ 确认后端 | **后端引擎** 看状态 | 需要同步的工具为「已停止/运行中」（不是「未安装」） |
 | ④ 推送并验证 | **推送到后端**（会先 Preview）→ 在 OpenCode / Codex 发「hi」 | 工具能正常出字 |
+
+健康检测和发送测试消息可能消耗供应商额度。Cherry Studio / Cindy 使用后端详情的「导入供应商」入口，用户在客户端再次确认，不参加自动推送；链接/文件包含明文凭证，禁止分享。详见[桌面客户端导入](desktop-client-imports.md)。
 
 未完成时 Dashboard 会突出四步引导；设置里可「再次显示引导」。
 

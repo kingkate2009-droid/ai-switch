@@ -22,12 +22,22 @@ English summary tables follow the Chinese sections.
 | QwenCode | `qwencode` | ✅ | ✅ modelProviders | ✅ | JSON + .env | 工具内选择 |
 | Kimi Code | `kimi-code` | ✅ | ✅ providers 表 | ✅ | TOML | default_model |
 | Goose | `goose` | ✅ | ✅ 多 env | 部分 | YAML secrets | 环境变量 |
-| Grok CLI | `grok-cli` | ✅ | 多 Key / 单 active provider | ✅ custom | .env | `GROKCLI_PROVIDER` |
+| Grok CLI / Grok Build | `grok-cli` | ✅ | direct 多 Key / gateway 单组合 | ✅ | `.env` 或 `$GROK_HOME/config.toml` | `GROKCLI_PROVIDER` 或 `models.default` |
 | Copilot CLI | `copilot-cli` | ✅ 有限 | ❌ 单 BYOK | ✅ | JSON byok | 覆盖 |
+| WorkBuddy Code CLI | `workbuddy` | ✅ | ✅ `models[]` | ✅ | JSON `models.json` | `availableModels` |
+| Pi CLI | `pi-cli` | ✅ | ✅ 每供应商/Key 独立 provider | ✅ | `~/.pi/agent/models.json` | Pi `/model` |
+| Factory Droid | `factory-droid` | ✅ | ✅ 多 custom models | ✅ | `~/.factory/settings.json` | Droid `/model` |
+| Kilo CLI | `kilo` | ✅ | ✅ 多自定义 Provider | ✅ | `~/.config/kilo/kilo.json` | Kilo `/model` |
+| Charm Crush | `crush` | ✅ | ✅ 多 Provider | ✅ | `$XDG_CONFIG_HOME/crush/crush.json` | Crush `/model` |
+| Oh My Pi | `oh-my-pi` | ✅ | ✅ 多 provider/model | ✅ | `~/.omp/agent/models.yml` | OMP `/model` |
 | Devin CLI | `devin` | ✅ 专用 | 仅 Devin 系 | — | JSON + credentials.toml | 专用 token |
-| Antigravity | `antigravity` | ✅ | 仅 Google | ✅ | JSON | 覆盖 |
+| Antigravity | `antigravity` | ✅ | 仅 Google | ✅（环境变量） | JSON + 环境变量 | 覆盖 |
 | Cursor CLI | `cursor-cli` | ❌ 只读 | — | — | JSON | 账号体系 |
-| **TRAE Work** | `trae-work` | ✅ 自定义模型清单 | ✅ 多模型条目 | ✅ baseUrl | JSON（托管文件） | TRAE Settings > Models |
+| **TRAE Work** | `trae-work` | ✅（仅 UI/项目托管清单） | ✅（项目托管清单） | ✅（UI 字段） | UI + 项目托管 JSON | TRAE Settings > Models |
+| Cherry Studio | `cherry-studio` | 手动导入 | 用户逐协议导入 | ✅ | 官方 provider deep link | 客户端确认 |
+| Cindy | `cindy` | 手动导入 | 用户确认的多协议连接 | ✅ | 官方 provider deep link / JSON 文件 | 客户端确认 |
+
+Cherry Studio 与 Cindy 不会由 Sync 自动写配置。后端详情中的“导入供应商”按客户端官方导入格式生成含明文 Key 的私密链接/文件；用户还需在客户端核对并确认。适配范围、端点限制和测试边界见[桌面客户端导入说明](./desktop-client-imports.md)。
 
 ### 安装形态：CLI / 客户端 / 插件
 
@@ -82,6 +92,22 @@ English summary tables follow the Chinese sections.
 ---
 
 ## 各引擎详解
+
+### 供应商端点如何影响同步
+
+在供应商设置选 **OpenAI Chat** 或 **OpenAI Responses**，会将文本模型限定在对应协议。模型手动选择或有效探测与该协议冲突时，该模型不写入；强制同步也不转换协议。选通用 **OpenAI** 则保留按模型、按工具自动选择。修改后重新推送，工具重新加载配置即可。
+
+| 直连适配器 | 显式 OpenAI 端点 |
+| --- | --- |
+| OpenClaw、OpenCode、Qwen Code、Kimi Code、WorkBuddy Code CLI | Chat 或 Responses，写入对应的原生配置 |
+| Codex CLI | 只同步 Responses |
+| Aider、Cline、Continue、Goose、Hermes、旧版 Grok CLI、Copilot CLI 的旧版 BYOK、TRAE Work、ZCode | 当前直连写入路径仅接受 Chat 类 OpenAI 端点，Responses 跳过；工具自身的供应商限制仍适用 |
+| Pi CLI、Factory Droid | Chat、Responses、Anthropic Messages；分别使用 Pi `openai-completions` / `openai-responses` / `anthropic-messages` 与 Droid `generic-chat-completion-api` / `openai` / `anthropic` |
+| Kilo CLI、Charm Crush | Chat、Responses、Anthropic Messages；按其官方自定义 Provider SDK/type 配置分别拆分协议 Provider |
+| Oh My Pi | Chat、Responses、Anthropic Messages；按官方 `models.yml` provider/model `api` 分别写入协议定义 |
+| Claude Code、Antigravity、Cursor CLI、Devin | 原生协议或登录凭证路径，不接收显式 OpenAI 端点 |
+
+这里描述的是本项目的**直连适配器**。通过网关连接时，配置跟随所选组合的协议；例如 Hermes、官方 Grok Build 和 Copilot CLI 的网关配置支持 Responses，详见[网关工具矩阵](smart-gateway.md)。
 
 ### OpenClaw (`backends/openclaw.py`)
 
@@ -165,23 +191,73 @@ English summary tables follow the Chinese sections.
 
 ### Grok CLI (`backends/grok-cli.py`)
 
-- **路径**: `~/.grok-cli/.env`
-- **差异**: 多 Key env + 当前 `GROKCLI_PROVIDER`；未知供应商走 `CUSTOM_API_KEY` / `CUSTOM_BASE_URL`
+- **direct 路径**: `~/.grok-cli/.env`，保持旧 `@stevederico/grok-cli` 的多 Key env + `GROKCLI_PROVIDER`；未知供应商走 `CUSTOM_API_KEY` / `CUSTOM_BASE_URL`
+- **gateway 路径**: 官方 Grok Build 的 `$GROK_HOME/config.toml`（默认 `~/.grok/config.toml`），写入一个 `model.<id>` BYOK 条目与 `models.default`
+- **协议**: `chat_completions`、`responses`、`messages`；官方字段为 `model`、`base_url`、`api_key`、`api_backend`
+- **依据**: [Grok Build Settings](https://docs.x.ai/build/settings)；网关路径与 legacy `.env` 路径隔离，切回 direct 仅恢复字段日志仍拥有的官方 TOML 字段
 
 ### Copilot CLI (`backends/copilot-cli.py`)
 
-- **路径**: `~/.copilot/settings.json` 的 `byok` 段
-- **差异**: 单 BYOK 槽位（provider_type + base_url + api_key + model）
+- **direct 路径**: 既有适配器保留 `~/.copilot/settings.json` 的 legacy `byok` 段
+- **gateway 路径**: 官方 `~/.copilot/providers.json`（`COPILOT_HOME` / `COPILOT_PROVIDERS_CONFIG` 可覆盖）和 `settings.json` 的 `model`
+- **协议**: OpenAI Chat Completions、OpenAI Responses（`wireApi: responses`）和 Anthropic Messages
+- **差异**: 单组合；保留官方 provider/model 列表中的用户条目，gateway 项使用 `aiswitch-gateway-` 前缀，切回 direct 恢复本功能管理项
+- **依据**: [Copilot CLI BYOK](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-llm-models) 与[配置目录](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference)
+
+### Pi CLI (`backends/pi_cli.py`)
+
+- **文件**：`~/.pi/agent/models.json`（`PI_CODING_AGENT_DIR` 可指定 agent 目录）
+- **协议**：Pi 原生 `openai-completions`、`openai-responses`、`anthropic-messages`；模型可分别指定 api/baseUrl
+- **合并**：每个供应商+Key 使用独立 `ai-switch-<id>` provider；同步仅替换该 ID，保留其它 provider 和根设置。凭证按 Pi 语法转义为字面值；保留 secret 类型，不把它当作环境变量/命令。
+- **限制**：Microsoft Azure `api-key` 样式的 OpenAI Chat 不写入（Pi 通用 OpenAI 兼容 auth 使用 Bearer）；其它非 HTTP(S) 或带 query/fragment 的自定义 URL 跳过。
+- **安全**：安装检测只查 `pi` CLI；缺 CLI、禁用、坏 Key 或网关模式不写入。无损处理以目标文件的并发/手改保护为前提；非法/重复键 JSON 或符号链接 fail-closed。
+- **依据**：[配置路径](https://docs.pi.dev/latest/configuration)、[models.json 契约](https://docs.pi.dev/latest/models-configuration)、[兼容端点](https://docs.pi.dev/latest/models)
+
+### Factory Droid (`backends/factory_droid.py`)
+
+- **文件**：`~/.factory/settings.json` 的 `customModels`；仅通过实际检测到的 `droid` CLI 同步。
+- **协议**：Chat→`generic-chat-completion-api`，Responses→`openai`，Messages→`anthropic`；使用官方 camelCase Base URL / provider / model 字段。
+- **合并**：管理项以 displayName 前缀标签标记，只替换/删除本工具的模型，保留用户模型、其它设置及数组顺序；坏 JSON 或非法 `customModels` 不写入。
+- **限制**：含 `${...}` 的 Key 不写入（Droid 会把它解释为环境变量引用）；key 值始终是本地直连凭证，不进入 AI Switch 审计/日志。
+- **依据**：[Factory BYOK 文档](https://docs.factory.ai/model-independence/byok)。组织策略可能禁止 BYOK；同步配置本身不代表 Droid 已成功运行该模型。
+
+### Kilo CLI (`backends/kilo.py`)
+
+- **文件**：`~/.config/kilo/kilo.json`（XDG 配置根目录）
+- **配置**：Kilo `provider` 表；Chat / Responses / Messages 分别选择 `@ai-sdk/openai-compatible`、`@ai-sdk/openai`、`@ai-sdk/anthropic`。
+- **边界**：AI Switch 管理的 Provider ID 以 `ai-switch-` 开头；不覆盖同名用户 Provider，合并写入并仅清理自有前缀项。协议模板不猜测额外请求头。
+
+### Charm Crush (`backends/crush.py`)
+
+- **文件**：`$XDG_CONFIG_HOME/crush/crush.json`，未设置时为 `~/.config/crush/crush.json`。
+- **配置**：Crush `providers` 表。按协议拆成 `completions`、`responses`、`messages` Provider，避免单个 Crush Provider 混用 Base URL 或 wire format。
+- **边界**：保留 Crush 其他配置项，仅维护 `ai-switch-` Provider；新版官方更推荐 Bash `crushrc`，本适配器使用仍受支持的 JSON 格式并不改写脚本。
+
+### Oh My Pi (`backends/oh_my_pi.py`)
+
+- **文件**：`$PI_CODING_AGENT_DIR/models.yml`（如配置）或 `~/.omp/agent/models.yml`；已有 `models.yaml` 时沿用现有文件。
+- **配置**：官方 `providers` 映射；协议按 `openai-completions`、`openai-responses`、`anthropic-messages` 显式写在模型上，Base URL 和 Bearer 认证位于各自隔离的 provider。
+- **保真**：通过 `ruamel.yaml` round-trip 模式保留手工 YAML 注释/字段；并使用原子替换和 symlink/并发变更保护。拒绝 `!` 开头密钥，避免被 OMP 解释为 shell 命令；字面 `$` 不会被写成命令或环境变量引用。
 
 ### Devin CLI (`backends/devin.py`)
 
 - **路径**: `~/.config/devin/config.json`、credentials.toml
 - **差异**: 仅 Devin/Windsurf 等专用 token，非通用 OpenAI 同步
 
+### WorkBuddy Code CLI (`backends/workbuddy.py`)
+
+- **路径**: 用户级 `~/.codebuddy/models.json`；项目级 `.codebuddy/models.json` 具有更高优先级，但本适配器只写用户级文件，避免把网关凭证写入项目目录
+- **官方字段**: `models[].id`、`name`、`vendor`、`apiKey`、`url`、`api`；Chat Completions 要求完整 `/chat/completions` URL，Responses 使用基础 URL并设置 `api: openai-responses`
+- **网关差异**: 一个组合，保留用户模型；AI Switch 使用真实上游模型 ID 和 `vendor: AI Switch Gateway` 标记托管条目，`availableModels` 同步默认模型列表；切回 direct 按字段 journal 恢复仍由本功能拥有的内容
+- **范围**: 只支持官方 Code CLI 的 OpenAI interface。WorkBuddy 桌面端有独立的模型设置路径和产品格式，本适配器不宣称两者兼容，也不写桌面端配置
+- **依据**: [CLI models.json](https://www.workbuddy.ai/docs/cli/models)、[CLI settings](https://www.workbuddy.ai/docs/cli/settings)、[CLI directory](https://www.workbuddy.ai/docs/cli/codebuddy-dir)；尚未启动真实 WorkBuddy CLI 生成
+
 ### Antigravity (`backends/antigravity.py`)
 
 - **路径**: `~/.gemini/antigravity-cli/settings.json`
-- **差异**: 仅 Google / Gemini Key 与可选 `GOOGLE_GEMINI_BASE_URL`
+- **官方 CLI 语义**: `modelProvider: "gemini"` 使 CLI 从进程环境读取 `GEMINI_API_KEY`；可选的 `GOOGLE_GEMINI_BASE_URL` 也来自进程环境。`customModelsConfig.customModels[]` 可在该模式下增加 Gemini API 模型，`modelName` 形如 `gemini-api://<base_url>/models/<model>`。
+- **当前适配器边界**: 旧 direct 适配器仍以 `settings.json` 为同步目标，但官方文档没有定义把 API Key 或 endpoint 环境变量持久化到该 JSON 的方式；因此不能把其 JSON 写入行为当作官方环境配置，也没有接入 AI Switch 网关同步。官方明确 `.env` 不生效，后续若要修正 direct 同步，需要先定义可逆的启动环境管理策略。
+- **来源**: [CLI settings](https://antigravity.google/docs/settings/)、[CLI reference](https://antigravity.google/docs/cli/reference/)、[Authenticate](https://antigravity.google/docs/install/)
 
 ### Cursor CLI (`backends/cursor-cli.py`)
 
@@ -196,16 +272,17 @@ English summary tables follow the Chinese sections.
   - **macOS**: `~/Library/Application Support/Trae*`、`Trae Work*`
   - **Windows**: `%APPDATA%\Trae*`、`%LOCALAPPDATA%\Trae*`（及 `ByteDance\Trae*`）；安装包常见于 `%LOCALAPPDATA%\Programs\Trae\`、`%ProgramFiles%\Trae\`
   - **Linux**: `~/.config/Trae*`、`~/.local/share/Trae*`
-  - **托管清单（始终）**:
+- **项目托管清单（不是 TRAE 官方格式）**:
     - macOS/Linux: `~/.trae-work/ai-switch-models.json`
     - Windows: `%APPDATA%\ai-switch\trae-work\ai-switch-models.json` 与 `~/.trae-work/ai-switch-models.json`
     - 若检测到产品目录，同时写入 `ai-switch-models.json` 与 `User/globalStorage/ai-switch.trae-work/models.json`
 - **差异**:
-  - TRAE 官方以 **UI 添加自定义模型** 为主（API 格式：OpenAI chat/completions 或 Anthropic messages；Base URL + model ID + API Key）
-  - 适配器将健康 Key 写成 **托管 JSON 清单**，便于对照导入；字段：`apiFormat` / `baseUrl` / `modelId` / `apiKey`
+  - TRAE 官方以 **UI 添加自定义模型** 为主（API 格式：OpenAI Chat Completions 或 Anthropic Messages；请求 URL + model ID + 认证信息）
+  - 适配器将健康 Key 写成 **AI Switch 自定义 JSON 清单**，便于对照导入；字段：`apiFormat` / `baseUrl` / `modelId` / `apiKey`。官方没有确认该文件、`User/globalStorage` 路径或这些字段是 TRAE 的持久化 schema，TRAE 不会因该清单存在而自动加载模型。
+  - 因此 TRAE 当前保留 direct 适配器的项目托管行为，但没有接入智能网关同步；不会把该清单描述为官方配置，也不会据此推断字段级恢复契约。
   - 安装检测：可执行文件 / 应用数据目录 / 进程（Windows 用 `tasklist`/`Get-CimInstance`）；**未安装不同步**
   - 运行中：跨平台进程名匹配（`Trae.exe` / `Trae.app` / `Trae Work` 等）
-  - 若官方落盘格式有变更，可在本适配器中扩展写入路径
+  - 若官方后续公开可维护的落盘格式、凭证归属和恢复规则，再评估替换项目托管清单并接入网关同步
 
 ---
 

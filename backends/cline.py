@@ -12,6 +12,10 @@ class ClineAdapter(BackendAdapter):
     display_name = "Cline"
 
     @property
+    def _providers_path(self) -> Path:
+        return Path.home() / '.cline' / 'data' / 'settings' / 'providers.json'
+
+    @property
     def _secrets_path(self) -> Path:
         return Path.home() / ".cline" / "data" / "secrets.json"
 
@@ -56,7 +60,8 @@ class ClineAdapter(BackendAdapter):
             ep = "openai"
 
         # Cline stores per-provider secrets
-        if ep == "anthropic" or prov == "anthropic":
+        anthropic = ep == 'anthropic' or (ep == 'openai' and not selected_endpoint and prov == 'anthropic')
+        if anthropic:
             secrets["ANTHROPIC_API_KEY"] = key["api_key"]
         else:
             secrets["OPENAI_API_KEY"] = key["api_key"]
@@ -67,7 +72,7 @@ class ClineAdapter(BackendAdapter):
         if api_url:
             config = self._load_config()
             config.setdefault("apiProvider", {})
-            if ep == "anthropic" or prov == "anthropic":
+            if anthropic:
                 config["apiProvider"]["anthropic"] = {
                     "apiKey": key["api_key"],
                     "baseUrl": api_url,
@@ -105,6 +110,9 @@ class ClineAdapter(BackendAdapter):
         self._save_config(config)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         secrets = self._load_secrets()
         config = self._load_config()
         changed = False

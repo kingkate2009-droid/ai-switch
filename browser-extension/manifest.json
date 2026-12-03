@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "AI Switch Check-in Bridge",
+  "version": "1.1.9",
+  "description": "Runs AI Switch check-ins in your existing Chrome profile after bulk approval for configured sites.",
+  "permissions": ["tabs", "scripting", "storage"],
+  "host_permissions": ["http://127.0.0.1:8787/*", "http://localhost:8787/*"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": {"service_worker": "worker.js"},
+  "action": {"default_title": "AI Switch Check-in", "default_popup": "popup.html"},
+  "content_scripts": [{
+    "matches": ["http://127.0.0.1:8787/*", "http://localhost:8787/*"],
+    "js": ["bridge.js"],
+    "run_at": "document_idle"
+  }]
+}

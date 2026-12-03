@@ -27,11 +27,14 @@ from core.providers import (
     probe_single_model,
     scan_models_with_status,
     set_extra_headers,
+    set_probe_vendor,
 )
 from core.endpoints import (
+    EXTENSION_BUCKETS,
     capability_record,
     endpoint_candidates,
     effective_model_endpoints,
+    health_monitoring_enabled,
 )
 
 # Max models to try for key-level health (performance cap).
@@ -650,12 +653,14 @@ def check_model_endpoints(
     model = str(model or "").strip()
     if not vendor or not key:
         return {"error": "Vendor or key not found", "model": model, "checks": {}}
+    if vendor.get('endpoint_type') in EXTENSION_BUCKETS:
+        return {'skipped':True,'model':model,'checks':{},'error':'Manual inventory; no automatic operation probe'}
     if vendor.get("archived") or key.get("archived"):
         return {"error": "Archived — excluded from health checks", "model": model, "checks": {}, "archived": True}
     if not model:
         return {"error": "Model id required", "model": model, "checks": {}}
 
-    set_extra_headers(vendor_headers(vendor))
+    set_probe_vendor(vendor, vendor_headers(vendor))
     checks = {}
     detected = []
     started = time.time()
@@ -1001,10 +1006,10 @@ def check_key_health(
 ) -> dict:
     """Key-level health check.
 
-    - Refresh model inventory when scan_models_flag and (not quick or inventory empty).
+    - Refresh model inventory when scan_models_flag is set, including quick checks.
     - Probe primary check_model first; on failure randomly try other models.
     - Key is unhealthy only when no candidate model works (or hard auth/network fail).
-    - quick=True: fewer fallbacks, 1 network retry, shorter timeout, skip scan if inventory exists.
+    - quick=True: fewer fallbacks, 1 network retry, shorter timeout.
     """
     ctx = health_check_profile("quick") if quick else health_check_profile("full")
     with ctx:
@@ -1038,6 +1043,8 @@ def _check_key_health_inner(
             break
     if not key_entry:
         return {"key_id": key_id, "healthy": False, "latency_ms": 0, "error": "Key not found"}
+    if vendor.get('endpoint_type') in EXTENSION_BUCKETS:
+        return {'key_id':key_id,'healthy':None,'skipped':True,'skip_reason':'manual_extension'}
     if vendor.get("archived") or key_entry.get("archived"):
         return {
             "key_id": key_id,
@@ -1061,7 +1068,7 @@ def _check_key_health_inner(
 
     start = time.time()
 
-    # 1) Model inventory: skip network scan in quick mode when we already have models
+    # 1) Refresh inventory before probing when requested, even in quick mode.
     scan_type = "openai_chat" if check_type == "openai_responses" else check_type
     scanned = []
     inventory_error = None
@@ -1070,7 +1077,8 @@ def _check_key_health_inner(
     # Quick checks may skip inventory refresh only when the key already has a
     # model list. New imports must scan first, otherwise the endpoint phase has
     # no model to probe and incorrectly returns "No usable model".
-    do_scan = bool(scan_models_flag) or (quick and not existing_ids)
+    fetch_models = key_entry.get("fetch_models") is not False
+    do_scan = fetch_models and (bool(scan_models_flag) or (quick and not existing_ids))
     if do_scan:
         # Model inventory is also a network operation. Retry an empty result
         # so a transient SSL/443 failure does not preserve a stale inventory.
@@ -1088,7 +1096,7 @@ def _check_key_health_inner(
             time.sleep(_RETRY_BACKOFF_BASE * (attempt + 1))
 
     existing = existing_ids
-    siblings = _sibling_model_ids(vendor, key_id)
+    siblings = _sibling_model_ids(vendor, key_id) if fetch_models else []
     # A successful fresh inventory is authoritative. Models removed from the
     # provider must disappear from the key and from its syncable model set.
     if inventory_refreshed:
@@ -1097,6 +1105,10 @@ def _check_key_health_inner(
         models = _merge_model_ids(scanned)
     else:
         models = _merge_model_ids(existing, siblings)
+    if not fetch_models:
+        check_models = [mid for mid in check_models if mid in models]
+        check_model = check_model if check_model in models else ""
+        default_model = default_model if default_model in models else ""
     # drop disabled from probe pool but keep full inventory for storage
     probe_pool = [m for m in models if m not in disabled] or list(models)
     # Ensure every primary check model is always in the probe pool
@@ -1219,6 +1231,11 @@ def _check_key_health_inner(
             "default_model": default_model,
             "check_model": check_model,
             "check_models": check_models,
+            "model_metadata": {
+                str(mid): value
+                for mid, value in (key_entry.get("model_metadata") or {}).items()
+                if str(mid) in set(models) and isinstance(value, dict)
+            },
         })
         if isinstance(selected_sync, list):
             updates["sync_models"] = selected_sync
@@ -1305,6 +1322,8 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
     vendor = get_vendor(vendor_id)
     if not vendor:
         return {"error": "Vendor not found", "results": []}
+    if vendor.get('endpoint_type') in EXTENSION_BUCKETS:
+        return {'skipped':True,'results':[],'skip_reason':'manual_extension'}
 
     key_entry = None
     for k in vendor.get("keys", []):
@@ -1321,25 +1340,46 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
     set_extra_headers(vendor_headers(vendor))
     models = list_model_ids(key_entry)
 
-    # If inventory empty, try scanning once (system retains scan results)
-    if not models:
-        scan_type = _resolve_check_type(vendor)
-        scanned = []
-        for attempt in range(_network_retry_attempts()):
-            try:
-                scanned, _, scan_ok = scan_models_with_status(scan_type, api_url, api_key)
-            except Exception:
-                scanned = []
-                scan_ok = False
-            if scan_ok or attempt + 1 >= _network_retry_attempts():
-                break
-            time.sleep(_RETRY_BACKOFF_BASE * (attempt + 1))
-        if scanned:
-            default_model = pick_default_model(scanned)
-            update_key_data(vendor_id, key_id, models=scanned, default_model=default_model)
-            key_entry = get_vendor(vendor_id)
-            key_entry = next((k for k in (key_entry or {}).get("keys", []) if k["id"] == key_id), key_entry)
-            models = list_model_ids(key_entry or {})
+    # Always refresh before checking all models, even when inventory exists.
+    # A successful empty list is authoritative; a failed request preserves the
+    # previous inventory and exposes the scan error alongside probe results.
+    scan_type = _resolve_check_type(vendor)
+    if scan_type == "openai_responses":
+        scan_type = "openai_chat"
+    scanned = []
+    scan_ok = False
+    inventory_error = None
+    fetch_models = key_entry.get("fetch_models") is not False
+    for attempt in range(_network_retry_attempts() if fetch_models else 0):
+        try:
+            scanned, inventory_error, scan_ok = scan_models_with_status(scan_type, api_url, api_key)
+        except Exception as exc:
+            scanned = []
+            inventory_error = f"Model inventory scan exception: {exc}"
+            scan_ok = False
+        if scan_ok or attempt + 1 >= _network_retry_attempts():
+            break
+        time.sleep(_RETRY_BACKOFF_BASE * (attempt + 1))
+    if scan_ok:
+        models = _merge_model_ids(scanned)
+        model_set = set(models)
+        refresh = {
+            "models": models,
+            "default_model": (key_entry.get("default_model") if key_entry.get("default_model") in model_set
+                              else pick_default_model(models)),
+            "disabled_models": [m for m in key_entry.get("disabled_models") or [] if m in model_set],
+            "model_health": {m: r for m, r in (key_entry.get("model_health") or {}).items() if m in model_set},
+            "endpoint_capabilities": {m: r for m, r in (key_entry.get("endpoint_capabilities") or {}).items() if m in model_set},
+            "model_metadata": {m: r for m, r in (key_entry.get("model_metadata") or {}).items() if m in model_set and isinstance(r, dict)},
+            "check_model": key_entry.get("check_model") if key_entry.get("check_model") in model_set else "",
+            "check_models": [m for m in key_entry.get("check_models") or [] if m in model_set],
+            "_replace_model_state": True,
+        }
+        if isinstance(key_entry.get("sync_models"), list):
+            refresh["sync_models"] = [model_id_of(m) for m in key_entry["sync_models"] if model_id_of(m) in model_set]
+        key_entry = update_key_data(vendor_id, key_id, **refresh) or {**key_entry, **refresh}
+    elif fetch_models and not inventory_error:
+        inventory_error = "Model inventory request failed"
 
     results = []
     model_health = dict(key_entry.get("model_health") or {})
@@ -1485,6 +1525,8 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
         "fail_models": fail_models,
         "disabled_models": sorted(disabled),
         "enabled_models": get_enabled_models(updated),
+        "models_refreshed": scan_ok,
+        "inventory_error": inventory_error,
         "results": results,
         "key": updated,
         "healthy": key_healthy,
@@ -1546,15 +1588,78 @@ def invalidate_health_cache_snapshot() -> None:
         _health_snap_at = 0.0
 
 
-def is_key_backend_syncable(vendor_id: str, key: dict, *, cache: dict = None) -> bool:
+def key_sync_policy(key: dict, verdict: dict, *, monitoring: bool, force: bool,
+                    max_age_hours: float | None = 24) -> bool:
+    """Pure decision: may this key's state be written into engine configs?
+
+    ``verdict`` is the cached health entry for the key (may be empty).
+    Split out from :func:`is_key_backend_syncable` so the policy can be tested
+    without the health cache or the settings file.
+    """
+    if not key or not key.get("api_key"):
+        return False
+    if key.get("enabled") is False:
+        return False
+    if not str(key.get("id") or ""):
+        return False
+    # This key opted out of global health monitoring: nothing is maintaining a
+    # verdict for it, so it must stay usable permanently.
+    if key.get("skip_health_monitoring"):
+        return True
+    # Nothing is maintaining verdicts, or the user just asked for this key:
+    # there is no defensible reason to refuse.
+    if force or not monitoring:
+        return True
+    h = verdict or {}
+    # Latest key-level verdict is authoritative — never keep quota/auth failures
+    # because an older model_health entry still says ok.
+    if h.get("healthy") is not True:
+        return False
+    if max_age_hours is not None:
+        checked = _parse_iso(h.get("checked_at") or "")
+        if checked is None:
+            return False
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - checked > timedelta(hours=max_age_hours):
+            return False
+    from core.endpoints import model_is_verified_usable
+    # Cap model scan — key health only needs one verified model
+    mids = list_model_ids(key)
+    if not mids:
+        return False
+    max_age_seconds = None if max_age_hours is None else float(max_age_hours) * 3600.0
+    return any(
+        model_is_verified_usable(key, mid, max_age_seconds=max_age_seconds)
+        for mid in mids[:30]
+    )
+
+
+def is_key_backend_syncable(vendor_id: str, key: dict, *, cache: dict = None,
+                            max_age_hours: float | None = 24,
+                            force: bool = False) -> bool:
     """Whether a key may be written into backend engine configs.
 
     - disabled keys: never
-    - known unhealthy (latest key health False): never
-    - only a recent successful key and model-endpoint probe: yes
+    - health monitoring off: every enabled key with an API key
+    - forced (explicit single-key/vendor sync): every enabled key with a key
+    - otherwise: known unhealthy (latest key health False): never
+    - otherwise: only a recent successful key and model-endpoint probe: yes
 
     Pass ``cache`` (from :func:`get_health_cache_snapshot`) when checking many
     keys so reconcile does not reload the cache file hundreds of times.
+
+    ``max_age_hours`` bounds how old the last successful probe may be. Pass
+    ``None`` for an explicit user-triggered push: the user asked for these keys
+    to be written *now*, so a healthy verdict from a day ago is still used
+    instead of silently dropping the key. Background upkeep keeps the default
+    window so abandoned keys eventually stop being written.
+
+    ``force`` skips every health/model verdict for a key the user explicitly
+    asked to sync (the per-key "sync" button). Clicking sync is an instruction,
+    not a request for another health check.
+
+    See :func:`key_sync_policy` for the decision itself.
     """
     if not key or not key.get("api_key"):
         return False
@@ -1563,26 +1668,16 @@ def is_key_backend_syncable(vendor_id: str, key: dict, *, cache: dict = None) ->
     kid = str(key.get("id") or "")
     if not kid:
         return False
+    monitoring = health_monitoring_enabled()
+    if force or not monitoring or key.get("skip_health_monitoring"):
+        return True
     if cache is None:
         cache = get_health_cache_snapshot()
-    h = (cache or {}).get(f"{vendor_id}:{kid}") or {}
-    # Latest key-level verdict is authoritative — never keep quota/auth failures
-    # because an older model_health entry still says ok.
-    if h.get("healthy") is not True:
-        return False
-    checked = _parse_iso(h.get("checked_at") or "")
-    if checked is None:
-        return False
-    if checked.tzinfo is None:
-        checked = checked.replace(tzinfo=timezone.utc)
-    if datetime.now(timezone.utc) - checked > timedelta(hours=24):
-        return False
-    from core.endpoints import model_is_verified_usable
-    # Cap model scan — key health only needs one verified model
-    mids = list_model_ids(key)
-    if not mids:
-        return False
-    return any(model_is_verified_usable(key, mid) for mid in mids[:30])
+    verdict = (cache or {}).get(f"{vendor_id}:{kid}") or {}
+    return key_sync_policy(
+        key, verdict, monitoring=monitoring, force=force,
+        max_age_hours=max_age_hours,
+    )
 
 
 def apply_health_to_backends(vendor: dict, key: dict, health: dict, *, reconcile: bool = True) -> None:
@@ -1621,7 +1716,7 @@ def apply_health_to_backends(vendor: dict, key: dict, health: dict, *, reconcile
             # this key via old model_health after a key-level probe failure.
             if key.get("model_health"):
                 updates["model_health"] = {}
-            if bool((get_settings() or {}).get("health_auto_disable")):
+            if bool((get_settings() or {}).get("health_auto_disable")) and not key.get("skip_health_monitoring"):
                 updates["enabled"] = False
                 health["enabled"] = False
             if updates:
@@ -1663,6 +1758,28 @@ def check_all_keys(
             if not include_disabled and k.get("enabled") is False:
                 continue
             ck = f"{v['id']}:{k['id']}"
+            if v.get('endpoint_type') in EXTENSION_BUCKETS:
+                skipped += 1
+                results.append(dict(vendor_id=v['id'],key_id=k['id'],healthy=None,skipped=True,skip_reason='manual_extension'))
+                continue
+            if k.get("skip_health_monitoring"):
+                # The key opted out of global monitoring. Keep it out of every
+                # bulk/scheduled round; the per-key check button still works.
+                skipped += 1
+                prev = cache_snap.get(ck) or {}
+                row = dict(prev) if prev else {
+                    "vendor_id": v["id"],
+                    "key_id": k["id"],
+                    "healthy": None,
+                    "latency_ms": 0,
+                    "error": "Health monitoring skipped for this key",
+                    "checked_at": None,
+                }
+                row["skipped"] = True
+                row["skip_reason"] = "health_monitoring_skipped"
+                row["skip_health_monitoring"] = True
+                results.append(row)
+                continue
             if only_due and not force:
                 prev = cache_snap.get(ck) or {}
                 if not key_is_due(prev, now=now):
@@ -1676,13 +1793,28 @@ def check_all_keys(
                     continue
             targets.append((v, k))
 
+    if only_due:
+        # Rotate overdue work fairly across bounded rounds. Fixed vendor order
+        # can repeatedly defer the same tail of the inventory.
+        def last_checked(target):
+            vendor, key = target
+            checked = _parse_iso((cache_snap.get(f"{vendor['id']}:{key['id']}") or {}).get("checked_at") or "")
+            if checked is None:
+                return float("-inf")
+            if checked.tzinfo is None:
+                checked = checked.replace(tzinfo=timezone.utc)
+            return checked.timestamp()
+        targets.sort(key=last_checked)
+
     def _check_target(target):
         vendor, key = target
         cache_key = f"{vendor['id']}:{key['id']}"
         health = check_key_health(
             vendor["id"],
             key["id"],
-            scan_models_flag=not quick,
+            # Every scheduled/bulk pass refreshes inventory before validation.
+            # Quick mode only changes probe timeouts and the fallback count.
+            scan_models_flag=True,
             quick=quick,
             persist=False,
             previous_health=cache_snap.get(cache_key) or {},
@@ -1864,13 +1996,10 @@ def check_all_keys(
         vendor_ids = {}
         for _v, _k in targets:
             vendor_ids[str(_v.get("id"))] = _v
-        # Add vendors referenced by deferred/skipped rows too
-        for row in results:
-            vid = row.get("vendor_id")
-            if vid and vid not in vendor_ids:
-                v = get_vendor(vid)
-                if v:
-                    vendor_ids[str(vid)] = v
+        # Only vendors actually probed in this round need an availability
+        # refresh. Due-only ticks must not probe every skipped vendor again.
+        probed_vendor_ids = {str(row.get("vendor_id")) for row in results if not row.get("skipped")}
+        vendor_ids = {vid: v for vid, v in vendor_ids.items() if vid in probed_vendor_ids}
         if vendor_ids:
             avails = {}
             with ThreadPoolExecutor(

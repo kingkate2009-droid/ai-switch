@@ -972,8 +972,8 @@ def _summarize_logs_by_key(logs: list, quota_per_unit: float) -> dict:
 
 
 def _today_str() -> str:
-    import datetime as _dt
-    return _dt.date.today().isoformat()
+    from core.checkin_time import checkin_day
+    return checkin_day()
 
 
 def _checkin_today(stats: dict, today: str) -> bool:

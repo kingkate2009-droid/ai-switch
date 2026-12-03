@@ -199,6 +199,9 @@ class ClaudeCodeAdapter(BackendAdapter):
         }
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_vendors
         candidates = []
         for v in get_vendors():

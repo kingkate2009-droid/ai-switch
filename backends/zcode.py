@@ -70,6 +70,18 @@ class ZCodeAdapter(BackendAdapter):
     name = "zcode"
     display_name = "ZCode"
 
+    @property
+    def personal_provider_path(self) -> Path:
+        override = os.environ.get('ZCODE_PERSONAL_PROVIDER_CONFIG_FILE')
+        if override:
+            path = Path(override)
+            if not path.is_absolute():
+                raise ValueError('ZCode personal provider file must use an absolute path')
+            return path
+        if os.environ.get('ZCODE_DATA_BASE_DIR'):
+            raise ValueError('Set ZCODE_PERSONAL_PROVIDER_CONFIG_FILE for a custom ZCode data directory')
+        return _config_path().with_name('provider_config.json')
+
     def on_key_added(self, vendor: dict, key: dict) -> None:
         if not self.should_sync(vendor, key):
             return
@@ -104,7 +116,7 @@ class ZCodeAdapter(BackendAdapter):
         if not api_key:
             return
         base_url = _normalize_base_url(vendor)
-        models = _list_enabled_models(key)
+        models = self.models_for_sync(vendor, key)
         providers = data.setdefault("provider", {})
         providers[pid] = {
             "options": {
@@ -122,6 +134,9 @@ class ZCodeAdapter(BackendAdapter):
             providers.pop(pid, None)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_vendors
         data = _load()
         providers = data.get("provider")

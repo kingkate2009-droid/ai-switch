@@ -187,6 +187,9 @@ def _is_kimi_like(vendor: dict) -> bool:
 
 
 def _provider_type(vendor: dict) -> str:
+    from core.endpoints import pinned_openai_endpoint
+    if pinned := pinned_openai_endpoint(vendor):
+        return 'openai_responses' if pinned == 'openai_responses' else 'openai_legacy'
     ep = (vendor.get("endpoint_type") or "").lower().strip()
     if ep in ("anthropic", "claude"):
         return "anthropic"
@@ -217,10 +220,16 @@ def _context_size(model: str, vendor: dict) -> int:
 
 
 def _list_models(key: dict, vendor: dict) -> list[str]:
-    from core.data import get_enabled_models
+    from core.data import get_enabled_models, list_model_ids
+    from backends.base import is_forced_key
     ids = []
     try:
-        ids = get_enabled_models(key)
+        if is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or "")):
+            # Explicit sync: write every fetched model, not only the ones a
+            # health check left enabled.
+            ids = list_model_ids(key)
+        else:
+            ids = get_enabled_models(key)
     except Exception:
         ids = []
     ids = [str(m).strip() for m in ids if str(m).strip()]
@@ -310,6 +319,7 @@ class KimiCodeAdapter(BackendAdapter):
         if env_tbl:
             entry["env"] = env_tbl
         providers[pid] = entry
+        providers.pop(pid + '-responses', None)
 
         models = data.setdefault("models", {})
         if not isinstance(models, dict):
@@ -320,9 +330,14 @@ class KimiCodeAdapter(BackendAdapter):
             if str(mk).startswith(pid + "/") or (isinstance(models.get(mk), dict) and models[mk].get("provider") == pid):
                 del models[mk]
         for mid in _list_models(key, vendor):
+            endpoint = _selected_kimi_endpoint(vendor, key, mid)
+            model_pid = pid
+            if endpoint == 'openai_responses' and ptype != 'openai_responses':
+                model_pid = pid + '-responses'
+                providers[model_pid] = dict(entry, type='openai_responses')
             alias = _model_alias(pid, mid)
             mentry: dict[str, Any] = {
-                "provider": pid,
+                "provider": model_pid,
                 "model": mid if mid != "default" else (key.get("default_model") or mid),
                 "max_context_size": _context_size(mid, vendor),
                 "display_name": f"{vendor.get('name') or vendor.get('provider') or 'AI'}: {key.get('name') or kid} / {mid}",
@@ -371,6 +386,7 @@ class KimiCodeAdapter(BackendAdapter):
         providers = data.get("providers")
         if isinstance(providers, dict):
             providers.pop(pid, None)
+            providers.pop(pid + '-responses', None)
         models = data.get("models")
         if isinstance(models, dict):
             for mk in list(models.keys()):
@@ -428,6 +444,9 @@ class KimiCodeAdapter(BackendAdapter):
         self._save(data)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_vendors
         data = self._load()
         providers = data.get("providers")
@@ -495,7 +514,7 @@ class KimiCodeAdapter(BackendAdapter):
                 endpoint = "anthropic"
                 provider = "anthropic"
             else:
-                endpoint = "openai"
+                endpoint = {'openai_responses': 'openai_responses', 'openai_legacy': 'openai_chat'}.get(ptype, 'openai')
                 provider = str(name).replace("managed:", "").replace(_MANAGED_PREFIX, "aiswitch-")[:40]
             out.append({
                 "name": f"Kimi Code: {name}",

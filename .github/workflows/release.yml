@@ -85,6 +85,15 @@ jobs:
           ./scripts/build_package.ps1
           Get-ChildItem dist/packages/
 
+      - name: Smoke test frozen executable
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            python scripts/check_package.py "dist/ai-switch.exe" --package-root "dist/packages/ai-switch-${{ steps.ver.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}"
+          else
+            python scripts/check_package.py "dist/ai-switch" --package-root "dist/packages/ai-switch-${{ steps.ver.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}"
+          fi
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
@@ -96,18 +105,23 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
-    # Run even if some matrix cells fail/cancel, as long as workflow isn't fully cancelled
-    # and at least we may have partial artifacts.
     if: |
-      always()
-      && !cancelled()
-      && (
-        startsWith(github.ref, 'refs/tags/v')
-        || github.event.inputs.upload_to_tag != ''
-      )
+      startsWith(github.ref, 'refs/tags/v')
+      || github.event.inputs.upload_to_tag != ''
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve release notes
+        id: notes
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            NOTES="docs/release-notes-${GITHUB_REF#refs/tags/v}.md"
+            if [ -f "$NOTES" ]; then
+              echo "path=$NOTES" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - name: Resolve release tag
         id: tag
@@ -129,7 +143,6 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: release-assets
-        continue-on-error: true
 
       - name: Flatten assets
         id: assets
@@ -143,8 +156,8 @@ jobs:
           ls -lah upload/ || true
           count=$(find upload -type f \( -name '*.tar.gz' -o -name '*.zip' \) | wc -l | tr -d ' ')
           echo "count=$count" >> "$GITHUB_OUTPUT"
-          if [ "$count" = "0" ]; then
-            echo "::error::No package artifacts found to attach"
+          if [ "$count" != "3" ]; then
+            echo "::error::Expected all 3 platform packages, found $count"
             exit 1
           fi
 
@@ -154,6 +167,7 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.tag }}
           files: upload/*
+          body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: true
           draft: false
           prerelease: false

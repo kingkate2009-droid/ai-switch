@@ -1,25 +1,33 @@
-"""Import real usage records from OpenClaw session transcripts."""
+"""Import usage from local OpenClaw, OpenCode and Codex records."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from core.data import (
     _all_key_models,
+    _append_usage_records,
     _load_usage_raw,
     _normalize_model_name,
     _save_usage_raw,
+    load_kv_payload,
     get_vendors,
+    save_kv_payload,
     update_settings,
 )
 
 log = logging.getLogger(__name__)
+_IMPORT_ALL_LOCK = threading.Lock()
 
 OPENCLAW_SESSIONS_DIR = Path.home() / ".openclaw" / "agents" / "main" / "sessions"
+_STATS_TZ = ZoneInfo("Asia/Shanghai")
 _FAKE_FRAC = "630931"
 _FAKE_MODELS = {
     "gpt-4o", "gpt-4o-mini", "gpt-4-turbo",
@@ -185,12 +193,16 @@ def _extract_from_line(obj: dict) -> Optional[dict]:
         total = (prompt or 0) + (completion or 0)
 
     cost = 0.0
+    cost_estimated = False
+    cost_reported = False
     c = usage.get("cost")
     if isinstance(c, dict):
         cost = float(c.get("total") or 0)
+        cost_reported = cost > 0
     elif isinstance(c, (int, float)):
         cost = float(c)
-    if not cost:
+        cost_reported = cost > 0
+    if not cost_reported:
         try:
             from core.pricing import estimate_cost
             cost = estimate_cost(
@@ -199,6 +211,7 @@ def _extract_from_line(obj: dict) -> Optional[dict]:
                 int(completion or 0),
                 int(total or 0),
             )
+            cost_estimated = bool(total)
         except Exception:
             pass
 
@@ -215,6 +228,8 @@ def _extract_from_line(obj: dict) -> Optional[dict]:
         "completion_tokens": int(completion or 0),
         "total_tokens": int(total or 0),
         "cost": float(cost or 0),
+        "_cost_estimated": cost_estimated,
+        "_cost_reported": cost_reported,
         "success": bool(success),
         "status_code": 200 if success else 500,
         "error": "" if success else (stop or "error"),
@@ -245,6 +260,7 @@ def import_openclaw_usage(sessions_dir: Optional[Path] = None, max_files: int = 
 
     added = 0
     scanned = 0
+    new_records = []
     for path in files:
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -292,23 +308,21 @@ def import_openclaw_usage(sessions_dir: Optional[Path] = None, max_files: int = 
                             rec["key_id"] = ""
                             rec["key_name"] = ""
 
-                    rec["id"] = str(max((int(x.get("id", 0) or 0) for x in records), default=0) + 1)
-                    records.append(rec)
+                    new_records.append(rec)
                     seen.add(sid)
                     seen.add(fp)
-                    added += 1
         except Exception as e:
             log.warning("Failed reading session %s: %s", path, e)
 
-    if added:
-        _save_usage_raw(records)
+    if new_records:
+        added, total = _append_usage_records(new_records, deduplicate=True)
         try:
             update_settings(usage_imported_at=datetime.now(timezone.utc).isoformat())
         except Exception:
             pass
         log.info("Imported %d OpenClaw usage records (scanned lines w/ usage: %d)", added, scanned)
 
-    return {"added": added, "scanned": scanned, "files": len(files), "total": len(records)}
+    return {"added": added, "scanned": scanned, "files": len(files), "total": total if new_records else len(records)}
 
 
 # ── OpenCode (SQLite) ──────────────────────────────────────
@@ -376,6 +390,7 @@ def _extract_opencode_message(msg_id: str, data_obj: dict) -> Optional[dict]:
         cost_f = float(cost or 0)
     except Exception:
         cost_f = 0.0
+    cost_reported = "cost" in data_obj and cost_f > 0
     if total <= 0 and cost_f <= 0:
         # still keep errors as zero-token failures if present
         if not data_obj.get("error"):
@@ -418,10 +433,12 @@ def _extract_opencode_message(msg_id: str, data_obj: dict) -> Optional[dict]:
     elif err:
         err_msg = str(err)[:300]
 
-    if not cost_f and total > 0:
+    cost_estimated = False
+    if not cost_reported and total > 0:
         try:
             from core.pricing import estimate_cost
             cost_f = estimate_cost(str(model or ""), prompt, completion, total)
+            cost_estimated = True
         except Exception:
             cost_f = 0.0
 
@@ -433,6 +450,8 @@ def _extract_opencode_message(msg_id: str, data_obj: dict) -> Optional[dict]:
         "completion_tokens": completion,
         "total_tokens": total,
         "cost": float(cost_f or 0),
+        "_cost_estimated": cost_estimated,
+        "_cost_reported": cost_reported,
         "success": success,
         "status_code": 200 if success else 500,
         "error": err_msg,
@@ -462,6 +481,7 @@ def import_opencode_usage(db_path: Optional[Path] = None, max_messages: int = 20
     index = _build_provider_index()
     added = 0
     scanned = 0
+    new_records = []
     try:
         uri = f"file:{path}?mode=ro"
         con = sqlite3.connect(uri, uri=True)
@@ -488,18 +508,16 @@ def import_opencode_usage(db_path: Optional[Path] = None, max_messages: int = 20
             if fp in seen:
                 continue
             _attach_vendor_fields(rec, index)
-            rec["id"] = str(max((int(x.get("id", 0) or 0) for x in records), default=0) + 1)
-            records.append(rec)
+            new_records.append(rec)
             seen.add(sid)
             seen.add(fp)
-            added += 1
         con.close()
     except Exception as e:
         log.warning("OpenCode usage import failed: %s", e)
         return {"added": 0, "scanned": scanned, "db": str(path), "total": len(records), "error": str(e)}
 
-    if added:
-        _save_usage_raw(records)
+    if new_records:
+        added, total = _append_usage_records(new_records, deduplicate=True)
         try:
             update_settings(usage_imported_at=datetime.now(timezone.utc).isoformat())
         except Exception:
@@ -510,18 +528,237 @@ def import_opencode_usage(db_path: Optional[Path] = None, max_messages: int = 20
         "added": added,
         "scanned": scanned,
         "db": str(path),
-        "total": len(records),
+        "total": total if new_records else len(records),
     }
 
 
-def import_all_usage() -> dict:
+def _extract_codex_token_usage(thread_id: str, ordinal: int, event: dict, thread: dict) -> Optional[dict]:
+    """Extract one incremental Codex token usage event from a rollout JSONL row."""
+    if not isinstance(event, dict) or event.get("type") != "token_usage_record":
+        return None
+    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
+    timestamp = _codex_local_timestamp(event.get("timestamp"))
+    if timestamp is None:
+        return None
+    try:
+        raw_input = max(0, int(usage.get("input_tokens") or 0))
+        cached_input = max(0, int(usage.get("cached_input_tokens") or 0))
+        cache_write = max(0, int(usage.get("cache_write_input_tokens") or 0))
+        output = max(0, int(usage.get("output_tokens") or 0))
+        reasoning = max(0, int(usage.get("reasoning_output_tokens") or 0))
+        total = max(0, int(usage.get("total_tokens") or (raw_input + output)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (raw_input or cached_input or cache_write or output or reasoning or total):
+        return None
+
+    model = str(thread.get("model") or "").strip()
+    if not model:
+        return None
+    # The catalog has no cache rates. This is a subtotal at catalog rates.
+    uncached_prompt = max(0, raw_input - cached_input)
+    from core.pricing import estimate_cost, get_model_price
+    known = get_model_price(model)["known"]
+    cost = estimate_cost(model, uncached_prompt, output) if known else 0.0
+
+    return {
+        "timestamp": timestamp,
+        "provider": str(thread.get("model_provider") or ""),
+        "model": _normalize_model_name(model) or model,
+        "prompt_tokens": raw_input,
+        "uncached_input_tokens": uncached_prompt,
+        # Codex includes reasoning output in output_tokens; don't bill it twice.
+        "completion_tokens": output,
+        "total_tokens": total,
+        "cached_input_tokens": cached_input,
+        "cache_write_input_tokens": cache_write,
+        "reasoning_tokens": reasoning,
+        "cost": float(cost or 0),
+        "_cost_estimated": known and bool(uncached_prompt or output),
+        "_cost_reported": False,
+        "_cost_estimate_method": "uncached_input_only; reasoning included in output; cached input excluded",
+        "success": True,
+        "status_code": 200,
+        "error": "",
+        "source": "codex_cli",
+        "source_id": f"codex_cli:{thread_id}:{ordinal}",
+        "session_id": str(thread_id),
+        "elapsed_ms": 0,
+    }
+
+
+def _codex_local_timestamp(value) -> Optional[str]:
+    """Store Codex events in the same local-naive date convention as dashboard filters."""
+    try:
+        stamp = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.astimezone(_STATS_TZ).replace(tzinfo=None).isoformat(timespec="microseconds")
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _codex_day_boundary(stream, size: int, day: str) -> int:
+    """Seek backward to the last earlier-day event, keeping exact JSONL offsets."""
+    pos, tail = size, b""
+    while pos > 0:
+        start = max(0, pos - 64 * 1024)
+        stream.seek(start)
+        lines = (stream.read(pos - start) + tail).split(b"\n")
+        tail = lines[0] if start else b""
+        end = start + sum(len(line) + 1 for line in lines) - 1
+        first = 1 if start else 0
+        for i in range(len(lines) - 1, first - 1, -1):
+            line = lines[i]
+            try:
+                event = json.loads(line) if b'"timestamp"' in line else None
+            except (ValueError, UnicodeError):
+                event = None
+            if isinstance(event, dict):
+                stamp = _codex_local_timestamp(event.get("timestamp"))
+                if stamp and stamp[:10] < day:
+                    return min(size, end + 1)
+            end -= len(line) + 1
+        pos = start
+    return 0
+
+
+def import_codex_usage(*, home: Optional[Path] = None, state_db_path: Optional[Path] = None,
+                       max_threads: int = 100, lookback_days: int = 2,
+                       full_history: bool = False) -> dict:
+    """Import incremental Codex token usage events from recent local rollouts.
+
+    Codex's state/history databases and rollout files are opened read-only. The
+    importer only adds unseen event IDs to AI Switch's usage store.
+    """
+    import sqlite3
+    from datetime import timedelta
+
+    codex_home = Path(home or os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    db_path = Path(state_db_path or codex_home / "state_5.sqlite")
+    if not db_path.exists():
+        return {"added": 0, "scanned": 0, "db": None, "total": len(_load_usage_raw()), "skipped": "db_not_found"}
+
+    records = _load_usage_raw()
+    seen = {str(r.get("source_id")) for r in records if r.get("source_id")}
+    new_records = []
+    checkpoints = load_kv_payload("codex_usage_import_offsets_v1", {})
+    if not isinstance(checkpoints, dict):
+        checkpoints = {}
+    dirty_checkpoints = False
+    now = datetime.now(timezone.utc)
+    cutoff = int((now - timedelta(days=max(1, min(int(lookback_days), 365)))).timestamp())
+    scanned = 0
+    local_today = now.astimezone(_STATS_TZ).date().isoformat()
+    try:
+        from core.native_monitoring import _vendor_key_index
+        provider_index = _vendor_key_index()
+    except Exception:
+        provider_index = {}
+
+    con = None
+    try:
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        thread_limit = max(1, min(int(max_threads), 2000))
+        if full_history:
+            rows = con.execute(
+                "SELECT id, rollout_path, model_provider, model, updated_at "
+                "FROM threads WHERE model = ? ORDER BY updated_at DESC LIMIT ?",
+                ("gpt-6-astra", thread_limit),
+            )
+        else:
+            rows = con.execute(
+                "SELECT id, rollout_path, model_provider, model, updated_at "
+                "FROM threads WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?",
+                (cutoff, thread_limit),
+            )
+        for thread_row in rows:
+            scanned += 1
+            thread = dict(thread_row)
+            rollout = Path(thread.get("rollout_path") or "")
+            if not rollout.is_file():
+                continue
+            try:
+                checkpoint_key = str(rollout)
+                saved = checkpoints.get(checkpoint_key) or {}
+                with rollout.open("rb") as stream:
+                    stamp = os.fstat(stream.fileno())
+                    offset = (saved.get("size") if not full_history and isinstance(saved, dict)
+                              and saved.get("inode") == stamp.st_ino else None)
+                    if isinstance(offset, int) and 0 < offset <= stamp.st_size:
+                        stream.seek(offset - 1)
+                        if stream.read(1) != b"\n":
+                            offset = None  # an older checkpoint may have consumed a partial line
+                    if not isinstance(offset, int) or not 0 <= offset <= stamp.st_size:
+                        offset = 0 if full_history else _codex_day_boundary(stream, stamp.st_size, local_today)
+                    stream.seek(offset)
+                    while line := stream.readline():
+                        if not line.endswith(b"\n"):
+                            break  # leave an in-flight append for the next scan
+                        offset = stream.tell()
+                        if b'"token_usage_record"' not in line:
+                            continue
+                        try:
+                            event = json.loads(line.decode("utf-8", errors="replace"))
+                        except (json.JSONDecodeError, TypeError, UnicodeError):
+                            continue
+                        ordinal = event.get("ordinal") if isinstance(event, dict) else None
+                        if not isinstance(ordinal, (int, str)) or not str(ordinal).isdigit():
+                            continue
+                        rec = _extract_codex_token_usage(str(thread.get("id") or ""), int(ordinal), event, thread)
+                        if not rec or rec["source_id"] in seen:
+                            continue
+                        provider_id = rec.get("provider") or ""
+                        identity = provider_index.get(provider_id)
+                        if identity:
+                            rec.update(identity)
+                        else:
+                            rec["vendor_id"] = ""
+                            rec["vendor_name"] = provider_id or "unknown"
+                            rec["key_id"] = ""
+                            rec["key_name"] = ""
+                        new_records.append(rec)
+                        seen.add(rec["source_id"])
+                    checkpoint = {"size": offset, "inode": stamp.st_ino}
+                    if checkpoint != saved:
+                        checkpoints[checkpoint_key] = checkpoint
+                        dirty_checkpoints = True
+            except OSError as exc:
+                log.warning("Codex rollout usage read failed (%s): %s", rollout.name, type(exc).__name__)
+    except Exception as exc:
+        log.warning("Codex usage import failed: %s", type(exc).__name__)
+        return {"added": 0, "scanned": scanned, "db": str(db_path), "total": len(records), "error": type(exc).__name__}
+    finally:
+        if con is not None:
+            con.close()
+
+    added, total = _append_usage_records(new_records, deduplicate=True) if new_records else (0, len(records))
+    if dirty_checkpoints:
+        save_kv_payload("codex_usage_import_offsets_v1", checkpoints)
+    return {"added": added, "scanned": scanned, "db": str(db_path), "total": total}
+
+
+def _import_all_usage_locked() -> dict:
     """Import usage from all known backend engines."""
     purged = purge_synthetic_usage()
     oc = import_openclaw_usage()
     opc = import_opencode_usage()
+    codex = import_codex_usage()
+    # Advance even when no records were added, so an idle stats page does not
+    # keep rescanning all engines after the previous timestamp expires.
+    update_settings(usage_imported_at=datetime.now(timezone.utc).isoformat())
     return {
         "purged": purged,
-        "added": int(oc.get("added") or 0) + int(opc.get("added") or 0),
+        "added": int(oc.get("added") or 0) + int(opc.get("added") or 0) + int(codex.get("added") or 0),
         "openclaw": oc,
         "opencode": opc,
+        "codex_cli": codex,
     }
+
+
+def import_all_usage() -> dict:
+    """Serialize engine scans; stats polling and manual import share this path."""
+    with _IMPORT_ALL_LOCK:
+        return _import_all_usage_locked()

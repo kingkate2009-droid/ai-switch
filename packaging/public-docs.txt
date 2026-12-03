@@ -1,0 +1,26 @@
+# Explicit public documentation allowlist; never copy local docs/evidence/.
+README-zh_CN.md
+README-zh_TW.md
+docs/quickstart.md
+docs/backends.md
+docs/desktop-client-imports.md
+docs/smart-gateway.md
+docs/chat.md
+docs/monitoring-center.md
+docs/account-switching.md
+docs/account-oauth-gateway-contracts.md
+docs/model-quality.md
+docs/model-capabilities.md
+docs/provider-compatibility-matrix.md
+docs/backend-request-headers.md
+docs/original-skill-library.md
+docs/sqlite-storage.md
+docs/troubleshoot-codex.md
+docs/adapter-contribution.md
+docs/release-notes-2.6.0.md
+docs/quality-sources/LICENSES.txt
+docs/screenshots/01-dashboard.png
+docs/screenshots/02-vendors.png
+docs/screenshots/03-backends.png
+docs/screenshots/06-routes.png
+docs/screenshots/08-stats.png

@@ -31,6 +31,7 @@ from core.data import (
 from core.endpoints import (
     DOWNSTREAM_ENDPOINT_TYPES,
     ENDPOINT_TO_DOWNSTREAM,
+    EXTENSION_BUCKETS,
     expand_endpoint_values,
     model_modality,
 )
@@ -77,6 +78,7 @@ def _norm_endpoint_types(raw) -> list[str]:
     out = []
     for t in raw:
         s = str(t or "").lower().strip()
+        s = EXTENSION_BUCKETS.get(s,s)
         if s in ("openai_chat", "openai-compatible", "openai_responses", "responses", "gemini", "gemini_generate"):
             s = "openai"
         if s in ("claude", "anthropic_messages", "messages"):
@@ -98,6 +100,8 @@ def _coarse_endpoint_types_for_model(vendor: dict, key: dict, model_id: str) -> 
     """Derive downstream buckets from verified matrix, else vendor/modality heuristics."""
     try:
         from core.endpoints import effective_model_endpoints, model_is_verified_usable
+        if vendor.get('endpoint_type') in EXTENSION_BUCKETS:
+            return [EXTENSION_BUCKETS[ep] for ep in effective_model_endpoints(vendor,key,model_id) if ep in EXTENSION_BUCKETS]
         if model_is_verified_usable(key, model_id):
             fine = effective_model_endpoints(vendor, key, model_id)
             buckets = []
@@ -191,7 +195,10 @@ def create_downstream_key(
     notes: str = "",
     enabled: bool = True,
     model_prices=None,
+    daily_budget=None,
 ) -> dict:
+    from core.gateway_budget import policy
+    daily = policy({} if daily_budget is None else daily_budget)
     with _lock:
         data = _load_data()
         items = data.setdefault("downstream_keys", [])
@@ -209,6 +216,8 @@ def create_downstream_key(
             "created_at": _now(),
             "updated_at": _now(),
         }
+        if daily:
+            entry['daily_budget'] = daily
         items.append(entry)
         _save_data(data)
     # rebuild outside lock
@@ -216,6 +225,8 @@ def create_downstream_key(
 
 
 def update_downstream_key(key_id: str, **kwargs) -> Optional[dict]:
+    from core.gateway_budget import policy
+    daily = policy(kwargs['daily_budget']) if 'daily_budget' in kwargs else None
     with _lock:
         data = _load_data()
         items = data.get("downstream_keys") or []
@@ -226,6 +237,8 @@ def update_downstream_key(key_id: str, **kwargs) -> Optional[dict]:
                 break
         if not found:
             return None
+        if daily is not None:
+            found['daily_budget'] = daily
         if kwargs.get("name") is not None:
             found["name"] = str(kwargs["name"]).strip()[:80] or found["name"]
         if "enabled" in kwargs and kwargs["enabled"] is not None:
@@ -274,19 +287,23 @@ def _upstream_candidates() -> list[dict]:
     except Exception:
         health = {}
 
+    from core.data import get_settings
+    monitoring = get_settings().get("health_check_enabled", True)
     # (vendor,key,endpoint_type) → candidate
     grouped: dict[tuple, dict] = {}
     for v in get_vendors():
+        if v.get("enabled") is False or v.get("archived"):
+            continue
         vid = str(v.get("id") or "")
         for k in v.get("keys") or []:
-            if k.get("enabled") is False:
+            if k.get("enabled") is False or k.get("archived"):
                 continue
             if not k.get("api_key"):
                 continue
             kid = str(k.get("id") or "")
             h = health.get(f"{vid}:{kid}") or {}
             # only route to known-healthy or not-yet-checked (treat unchecked as usable if enabled)
-            if h.get("healthy") is False:
+            if h.get("healthy") is False and not k.get("skip_health_monitoring") and monitoring:
                 continue
             models = get_enabled_models(k)
             if not models and h.get("models"):
@@ -505,6 +522,8 @@ def resolve_route(downstream: dict, model: str, *, endpoint_type: str = "openai"
     )
     for r in ordered:
         route_ep = (r.get("endpoint_type") or "openai").lower().strip()
+        if (route_ep in EXTENSION_BUCKETS.values() or ep in EXTENSION_BUCKETS.values()) and ep != route_ep:
+            continue
         # For media endpoints require exact bucket match; chat may fall back
         if ep in ("image", "video", "audio", "translation") and route_ep != ep:
             continue
@@ -519,6 +538,8 @@ def resolve_route(downstream: dict, model: str, *, endpoint_type: str = "openai"
         v = get_vendor(str(r.get("vendor_id")))
         k = get_key(str(r.get("vendor_id")), str(r.get("key_id"))) if v else None
         if not v or not k or not k.get("api_key") or k.get("enabled") is False:
+            continue
+        if v.get('endpoint_type') in EXTENSION_BUCKETS and EXTENSION_BUCKETS[v['endpoint_type']] != ep:
             continue
         return {
             "vendor": v,

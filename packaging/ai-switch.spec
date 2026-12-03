@@ -3,6 +3,7 @@
 
 import sys
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 block_cipher = None
 # SPECPATH is the directory that contains this .spec file (packaging/)
@@ -15,8 +16,12 @@ datas = [
     (str(root / "templates"), "templates"),
     (str(root / "static"), "static"),
     (str(root / "locales"), "locales"),
+    (str(root / "core" / "pricing_catalog.json"), "core"),
+    (str(root / "docs" / "quality-sources" / "LICENSES.txt"), "third-party/quality-sources"),
     (str(root / "VERSION"), "."),
 ]
+_tz_datas, _tz_binaries, _tz_hiddenimports = collect_all("tzdata")
+datas += _tz_datas
 
 hiddenimports = [
     "json5",
@@ -24,6 +29,7 @@ hiddenimports = [
     "flask",
     "requests",
     "tomli",
+    "tzdata",
     "backends",
     "backends.base",
     "backends.openclaw",
@@ -59,11 +65,16 @@ hiddenimports = [
     "core.scheduler",
     "core.crypto_backup",
 ]
+# These registries discover modules at runtime; static analysis cannot see the
+# adapter imports. Keep packaged builds aligned with the source registry.
+hiddenimports += _tz_hiddenimports
+hiddenimports += collect_submodules("backends")
+hiddenimports += collect_submodules("core.account_adapters")
 
 a = Analysis(
     [str(root / "run.py")],
     pathex=[str(root)],
-    binaries=[],
+    binaries=_tz_binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

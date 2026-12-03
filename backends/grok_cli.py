@@ -7,10 +7,11 @@ from backends.base import BackendAdapter
 
 
 class GrokCliAdapter(BackendAdapter):
-    """Adapter for @stevederico/grok-cli (Universal LLM CLI).
+    """Adapter for the legacy grok-cli env format and official Grok Build.
 
-    Config is stored as env vars in ~/.grok-cli/.env
-    See: https://github.com/stevederico/grok-cli
+    Direct synchronization keeps the existing @stevederico/grok-cli format in
+    ``~/.grok-cli/.env``. Gateway synchronization targets the official Grok
+    Build user config at ``$GROK_HOME/config.toml`` instead.
     """
 
     name = "grok-cli"
@@ -52,6 +53,12 @@ class GrokCliAdapter(BackendAdapter):
     def _env_path(self) -> Path:
         return self._config_dir / ".env"
 
+    @property
+    def _grok_config_path(self) -> Path:
+        """Official Grok Build user config (``$GROK_HOME/config.toml``)."""
+        home = (os.environ.get("GROK_HOME") or "").strip()
+        return (Path(home).expanduser() if home else Path.home() / ".grok") / "config.toml"
+
     def _load_env(self) -> dict:
         if not self._env_path.exists():
             return {}
@@ -85,9 +92,8 @@ class GrokCliAdapter(BackendAdapter):
                             continue  # drop
                         lines.append(f'{k}="{val}"')
                         seen.add(k)
-                    else:
-                        lines.append(raw)
-                        seen.add(k)
+                    # env contains all original variables except the ones
+                    # explicitly removed (e.g. a now-incompatible key).
         for k, v in env.items():
             if k in seen or v is None:
                 continue
@@ -115,8 +121,7 @@ class GrokCliAdapter(BackendAdapter):
             api_url = vendor.get("proxy_target", "") or vendor.get("api_url", "")
             if api_url:
                 env["CUSTOM_BASE_URL"] = api_url.rstrip("/")
-            from core.data import get_enabled_models
-            models = get_enabled_models(key)
+            models = self.models_for_sync(vendor, key)
             if models:
                 mid = models[0]["id"] if isinstance(models[0], dict) else models[0]
                 if mid:
@@ -129,8 +134,7 @@ class GrokCliAdapter(BackendAdapter):
             if dm:
                 env["XAI_MODEL"] = dm
             else:
-                from core.data import get_enabled_models
-                models = get_enabled_models(key)
+                models = self.models_for_sync(vendor, key)
                 if models:
                     env["XAI_MODEL"] = models[0]
         elif alias == "azure":
@@ -160,6 +164,9 @@ class GrokCliAdapter(BackendAdapter):
         self._save_env(env)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         # Pick the first healthy/syncable key (single-slot CLI)
         chosen = self.pick_syncable_key()
         if chosen:
@@ -214,8 +221,8 @@ class GrokCliAdapter(BackendAdapter):
         key_vars = [v for v in set(self._KEY_ENV.values()) | {"CUSTOM_API_KEY"} if env.get(v)]
         det = detect_install(
             cli_commands=("grok", "grok-cli", "grok.exe", "grok-cli.exe"),
-            data_dirs=[self._config_dir],
-            config_files=[self._env_path],
+            data_dirs=[self._config_dir, self._grok_config_path.parent],
+            config_files=[self._env_path, self._grok_config_path],
             treat_config_as_installed=True,
         )
         msg = f"{len(key_vars)} key(s) in .env"
@@ -240,6 +247,7 @@ class GrokCliAdapter(BackendAdapter):
     def config_files(self) -> list[dict]:
         return [
             {"path": str(self._env_path), "label": "Env Config", "type": "env"},
+            {"path": str(self._grok_config_path), "label": "Grok Build Config", "type": "toml"},
         ]
 
     def get_config_template(self) -> list[dict]:

@@ -44,12 +44,7 @@ class QwenCodeAdapter(BackendAdapter):
         # Also add as a model provider if base_url available
         if vendor.get("api_url"):
             settings.setdefault("modelProviders", {}).setdefault("openai", [])
-            settings["modelProviders"]["openai"].append({
-                "id": prov,
-                "baseUrl": vendor["api_url"],
-                "envKey": list(settings["env"].keys())[-1],
-                "model": "qwen-coder-plus",
-            })
+            self._replace_vendor_models(settings, vendor, key)
 
         self._save_settings(settings)
 
@@ -57,11 +52,31 @@ class QwenCodeAdapter(BackendAdapter):
         prov = vendor.get("provider", "").lower()
         settings = self._load_settings()
         # Remove model provider entry
-        providers = settings.get("modelProviders", {}).get("openai", [])
-        settings["modelProviders"]["openai"] = [p for p in providers if p.get("id") != prov]
+        providers = settings.setdefault("modelProviders", {}).get("openai", [])
+        slot = self._key_slot(vendor, key)
+        settings['env'] = {k: v for k, v in settings.get('env', {}).items() if k != slot}
+        settings["modelProviders"]["openai"] = [p for p in providers if p.get("envKey") != slot and p.get("id") != prov]
         self._save_settings(settings)
 
+    @staticmethod
+    def _key_slot(vendor, key):
+        return f"AI_SWITCH_QWEN_KEY_{vendor['id']}_{key['id']}"
+
+    def _replace_vendor_models(self, settings, vendor, key):
+        slot = self._key_slot(vendor, key)
+        providers = settings.setdefault('modelProviders', {})
+        entries = [e for e in providers.get('openai', []) if e.get('envKey') != slot]
+        for mid in self.models_for_sync(vendor, key):
+            endpoint = self.selected_model_endpoint(vendor, key, mid)
+            entries.append({'id': mid, 'baseUrl': vendor.get('proxy_target') or vendor['api_url'],
+                            'envKey': slot, 'wireApi': 'responses' if endpoint == 'openai_responses' else 'chat-completions'})
+            settings['env'][slot] = key['api_key']
+        providers['openai'] = entries
+
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         settings = self._load_settings()
         env = settings.get("env", {})
         from core.data import get_vendors
@@ -89,31 +104,23 @@ class QwenCodeAdapter(BackendAdapter):
             env.pop(slot, None)
         settings["env"] = env
         model_providers = settings.get("modelProviders") or {}
-        desired_models = []
-        seen = set()
+        model_providers['openai'] = []
+        settings['modelProviders'] = model_providers
+        for slot in list(env):
+            if slot.startswith('AI_SWITCH_QWEN_KEY_'):
+                del env[slot]
         for v in get_vendors():
             prov = str(v.get("provider") or "").lower()
             selected = self.pick_syncable_key(vendor=v)
             if not selected or not v.get("api_url"):
                 continue
-            if prov in seen:
-                continue
             _, selected_key = selected
-            from core.data import get_enabled_models
-            model_ids = self.filter_model_ids(v, selected_key, get_enabled_models(selected_key))
+            model_ids = self.models_for_sync(v, selected_key)
             if (selected_key.get("models") or isinstance(selected_key.get("sync_models"), list)) and not model_ids:
                 continue
-            seen.add(prov)
-            slot = slot_for(prov)
-            desired_models.append({
-                "id": prov,
-                "baseUrl": v["api_url"],
-                "envKey": slot,
-                "model": "qwen-coder-plus",
-            })
+            self._replace_vendor_models(settings, v, selected_key)
         # The manager owns this provider list; rebuilding it removes entries
         # for deleted/disabled keys instead of accumulating duplicates.
-        model_providers["openai"] = desired_models
         settings["modelProviders"] = model_providers
         self._save_settings(settings)
 

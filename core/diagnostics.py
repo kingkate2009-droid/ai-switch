@@ -70,7 +70,7 @@ def collect_diagnostics(*, for_issue: bool = False) -> dict:
     for_issue=True includes extra fields useful for GitHub issues
     (recent health failures, last push summary, usage counts) without secrets.
     """
-    from core.data import DATA_PATH, SQLITE_PATH, DATA_DIR, get_vendors, get_settings
+    from core.data import DATA_PATH, SQLITE_PATH, DATA_DIR, get_storage_status, get_vendors, get_settings
     try:
         from core.data import _load_usage_raw
     except Exception:
@@ -92,7 +92,17 @@ def collect_diagnostics(*, for_issue: bool = False) -> dict:
         except Exception:
             pass
 
-    vendors = get_vendors()
+    storage = get_storage_status()
+    # Keep the diagnostics endpoint responsive and useful while another
+    # process is holding the database. Detailed document-derived fields are
+    # intentionally omitted until the bounded probe reports a readable store.
+    storage_available = storage.get("responsive") and storage.get("readable")
+    if storage_available:
+        vendors = get_vendors()
+        settings = get_settings() or {}
+    else:
+        vendors = []
+        settings = {}
     keys = sum(len(v.get("keys") or []) for v in vendors)
     enabled_keys = sum(
         1
@@ -100,38 +110,39 @@ def collect_diagnostics(*, for_issue: bool = False) -> dict:
         for k in (v.get("keys") or [])
         if k.get("enabled") is not False and k.get("api_key")
     )
-    settings = get_settings() or {}
     backends = []
-    for name, adapter in get_all_backends().items():
-        cfg = get_backend_config(name)
-        st = {}
-        try:
-            st = adapter.get_status() or {}
-        except Exception as e:
-            st = {"error": str(e)[:200]}
-        last_sync = cfg.get("last_sync") if isinstance(cfg, dict) else None
-        backends.append({
-            "name": name,
-            "display_name": getattr(adapter, "display_name", name),
-            "disabled": bool(cfg.get("disabled")),
-            "supports_byok": bool(getattr(adapter, "supports_byok", True)),
-            "supports_active_switch": bool(getattr(adapter, "supports_active_switch", False)),
-            "status": st,
-            "last_sync": last_sync,
-        })
+    if storage_available:
+        for name, adapter in get_all_backends().items():
+            cfg = get_backend_config(name)
+            st = {}
+            try:
+                st = adapter.get_status() or {}
+            except Exception as e:
+                st = {"error": str(e)[:200]}
+            last_sync = cfg.get("last_sync") if isinstance(cfg, dict) else None
+            backends.append({
+                "name": name,
+                "display_name": getattr(adapter, "display_name", name),
+                "disabled": bool(cfg.get("disabled")),
+                "supports_byok": bool(getattr(adapter, "supports_byok", True)),
+                "supports_active_switch": bool(getattr(adapter, "supports_active_switch", False)),
+                "status": st,
+                "last_sync": last_sync,
+            })
 
     data_size = SQLITE_PATH.stat().st_size if SQLITE_PATH.exists() else 0
     # usage now lives inside the SQLite store; report its decoded size there
     usage_size = 0
     try:
         from core.data import load_kv_payload
-        usage_payload = load_kv_payload("usage")
-        if usage_payload is not None:
-            usage_size = len(json.dumps(usage_payload, ensure_ascii=False))
+        if storage.get("responsive"):
+            usage_payload = load_kv_payload("usage")
+            if usage_payload is not None:
+                usage_size = len(json.dumps(usage_payload, ensure_ascii=False))
     except Exception:
         pass
     try:
-        usage_n = len(_load_usage_raw())
+        usage_n = len(_load_usage_raw()) if storage_available else 0
     except Exception:
         usage_n = 0
 
@@ -173,6 +184,7 @@ def collect_diagnostics(*, for_issue: bool = False) -> dict:
             "legacy_json": [p.name for p in DATA_DIR.glob("data.json*")],
             "audit_path": str(AUDIT_PATH),
             "audit_events": len(list_events(limit=500)),
+            "storage": storage,
         },
         "settings": {
             "health_check_enabled": bool(settings.get("health_check_enabled")),
@@ -198,7 +210,7 @@ def collect_diagnostics(*, for_issue: bool = False) -> dict:
     }
     if for_issue:
         out["last_push"] = last_push_out
-        out["recent_health_failures"] = _recent_health_failures(25)
+        out["recent_health_failures"] = _recent_health_failures(25) if storage_available else []
         out["recent_audit"] = list_events(limit=30)
         out["note"] = (
             "This pack intentionally excludes API keys and secrets. "

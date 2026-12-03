@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 import requests
 
-from backends.base import BackendAdapter, home_config_dir, home_data_dir
+from backends.base import BackendAdapter, home_config_dir, home_data_dir, is_forced_key, provider_label
 from core.data import vendor_headers
 
 log = logging.getLogger(__name__)
@@ -155,6 +155,16 @@ class OpenCodeAdapter(BackendAdapter):
             return {"$schema": "https://opencode.ai/config.json", "provider": {}}
         best.setdefault("$schema", "https://opencode.ai/config.json")
         best.setdefault("provider", {})
+        # Decode only exact mirrors of our managed legacy blocks. Rebuilding
+        # the V2 view on save then handles wire changes and removed models;
+        # independent/user-edited V2 entries remain untouched.
+        native = best.get('providers') or {}
+        for pid, block in best['provider'].items():
+            if (isinstance(block, dict) and pid in native and
+                    (block.get('options') or {}).get('_managed') == self.MANAGED_TAG and
+                    block.get('npm') in self._V2_PACKAGES and
+                    native[pid] == self.native_provider_block(block)):
+                del native[pid]
         return best
 
     def _save_config(self, data: dict) -> None:
@@ -164,7 +174,7 @@ class OpenCodeAdapter(BackendAdapter):
         data.setdefault("provider", {})
         # Never write managed options._managed into a key OpenCode might reject —
         # keep it under options for our tracking (OpenCode ignores unknown option keys)
-        text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        text = json.dumps(self._native_config(data), indent=2, ensure_ascii=False) + "\n"
         # Atomic write
         tmp = path.with_suffix(".jsonc.tmp")
         tmp.write_text(text, encoding="utf-8")
@@ -260,7 +270,7 @@ class OpenCodeAdapter(BackendAdapter):
         # Full config patch
         response = requests.patch(
             f"{base_url}/config",
-            json=config,
+            json=self._native_config(config),
             auth=basic_auth,
             timeout=8,
         )
@@ -438,9 +448,33 @@ class OpenCodeAdapter(BackendAdapter):
         ep = (endpoint_type or "openai").lower()
         if ep == "anthropic":
             return "@ai-sdk/anthropic"
+        if ep == "responses":
+            return "@ai-sdk/openai"
         if ep in ("google", "gemini"):
             return "@ai-sdk/google"
         return "@ai-sdk/openai-compatible"
+
+    _V2_PACKAGES = {'@ai-sdk/openai': 'openai-compatible/responses', '@ai-sdk/openai-compatible': 'openai-compatible',
+                    '@ai-sdk/anthropic': 'anthropic-compatible', '@ai-sdk/google': 'google'}
+
+    @classmethod
+    def native_provider_block(cls, block: dict) -> dict:
+        return {'name': block['name'], 'package': '@opencode/ai/providers/' + cls._V2_PACKAGES[block['npm']],
+                'settings': {k: v for k, v in block['options'].items() if k != '_managed'},
+                'models': {mid: dict(meta, modelID=mid) for mid, meta in block['models'].items()}}
+
+    def _native_config(self, config: dict) -> dict:
+        # Keep the adapter's legacy provider view for compatibility. Mirror only
+        # managed entries into V2, preserving any user-owned V2 provider IDs.
+        native = dict(config.get('providers') or {})
+        for pid, block in (config.get('provider') or {}).items():
+            if (block.get('options') or {}).get('_managed') != self.MANAGED_TAG:
+                continue
+            if block.get('npm') not in self._V2_PACKAGES:
+                continue
+            if pid not in native:
+                native[pid] = self.native_provider_block(block)
+        return dict(config, providers=native) if native or 'providers' in config else config
 
     @staticmethod
     def _normalize_base_url(url: str, endpoint_type: str = "") -> str:
@@ -460,7 +494,13 @@ class OpenCodeAdapter(BackendAdapter):
         return url + "/v1"
 
     @staticmethod
-    def _models_map(key: dict) -> dict:
+    def _models_map(key: dict, include_all: bool = False) -> dict:
+        """Model map for one provider block.
+
+        ``include_all`` is used by an explicit per-key push: every fetched
+        model is written, including ones a health check parked in
+        ``disabled_models`` and ones excluded from ``sync_models``.
+        """
         from core.data import get_enabled_models
         out = {}
         enabled = set(get_enabled_models(key))
@@ -469,16 +509,17 @@ class OpenCodeAdapter(BackendAdapter):
             if not mid:
                 continue
             mid = str(mid)
-            if mid not in enabled:
+            if not include_all and mid not in enabled:
                 continue
-            name = m.get("name", mid) if isinstance(m, dict) else mid
+            name = (key.get("model_aliases") or {}).get(mid) or (m.get("name", mid) if isinstance(m, dict) else mid)
             out[mid] = {"name": str(name)}
         if not out:
-            for mid in get_enabled_models(key):
+            ids = [str(mid) for mid in (key.get("models") or [])] if include_all else list(enabled)
+            for mid in ids:
                 out[str(mid)] = {"name": str(mid)}
         if not out and key.get("default_model"):
             dm = str(key["default_model"])
-            if dm in enabled:
+            if include_all or dm in enabled:
                 out[dm] = {"name": dm}
         return out
 
@@ -512,6 +553,9 @@ class OpenCodeAdapter(BackendAdapter):
         # Zen must stay on built-in catalog (auth.json only)
         if self._is_opencode_zen(vendor):
             return False
+        from core.endpoints import pinned_openai_endpoint
+        if pinned_openai_endpoint(vendor):
+            return True
         pid = self._provider_id(vendor)
         if pid not in _BUILTIN_PROVIDERS:
             return True
@@ -536,6 +580,19 @@ class OpenCodeAdapter(BackendAdapter):
             return False
         return True
 
+    @staticmethod
+    def _provider_label(vendor: dict, key: dict, suffix: str = "") -> str:
+        """Display label for a per-key provider: ``<vendor> · <key>``.
+
+        Provider ids are per vendor+key, so the label must carry both halves;
+        a bare key name ("key-kqww") or a bare vendor name made the OpenCode
+        model picker ambiguous.
+        """
+        label = provider_label(vendor, key)
+        if suffix:
+            label = f"{label} ({suffix})"
+        return label
+
     def _build_provider_block(self, vendor: dict, key: dict, existing: Optional[dict] = None) -> dict:
         """Build one OpenCode provider block.
 
@@ -558,12 +615,14 @@ class OpenCodeAdapter(BackendAdapter):
             ep = "anthropic"
         elif selected_endpoint == "gemini_generate":
             ep = "google"
+        elif selected_endpoint == "openai_responses":
+            ep = "responses"
         else:
             ep = "openai"
         base_url = self._normalize_base_url(api_url, ep)
         block = {
             "npm": self._npm_for_endpoint(ep),
-            "name": vendor.get("name") or self._provider_id(vendor),
+            "name": self._provider_label(vendor, key),
             "options": {
                 "baseURL": base_url,
                 "_managed": self.MANAGED_TAG,
@@ -595,6 +654,8 @@ class OpenCodeAdapter(BackendAdapter):
             return "google"
         if endpoint == "openai_chat":
             return "openai"
+        if endpoint == "openai_responses":
+            return "responses"
         return ""
 
     def _build_provider_blocks(self, vendor: dict, key: dict, base_pid: str,
@@ -604,10 +665,10 @@ class OpenCodeAdapter(BackendAdapter):
         A single OpenCode provider cannot mix ``@ai-sdk/openai-compatible``
         with ``@ai-sdk/anthropic`` or ``@ai-sdk/google``.  Grouping here keeps
         model-level endpoint selection intact while preserving one API key.
-        Responses-only models are excluded because OpenCode's compatible
-        provider does not expose the Responses API.
+        Responses-only models use their own provider package.
         """
-        raw = self._models_map(key)
+        forced = is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or ""))
+        raw = self._models_map(key, include_all=forced)
         usable = self.filter_model_ids(vendor, key, raw.keys())
         groups: dict[str, dict] = {}
         for mid in usable:
@@ -619,7 +680,9 @@ class OpenCodeAdapter(BackendAdapter):
             # metadata to evaluate. A detected/manual empty endpoint set must
             # not be resurrected here.
             if not key.get("models") and not key.get("endpoint_capabilities"):
-                groups["openai"] = dict(existing.get("models") or {})
+                family = self._endpoint_family(self.selected_model_endpoint(vendor, key, 'default'))
+                if family:
+                    groups[family] = dict(existing.get("models") or {})
         if not groups:
             return {}
         multiple = len(groups) > 1
@@ -627,16 +690,21 @@ class OpenCodeAdapter(BackendAdapter):
         for family, models in groups.items():
             pid = base_pid if not multiple else f"{base_pid}-{family}"
             previous = existing if pid == base_pid else None
-            out[pid] = self._build_provider_block_for_models(vendor, key, models, family, previous)
+            out[pid] = self._build_provider_block_for_models(
+                vendor, key, models, family, previous,
+                suffix=family if multiple else "",
+            )
         return out
 
     def _build_provider_block_for_models(self, vendor: dict, key: dict, models: dict,
-                                         family: str, existing: Optional[dict] = None) -> dict:
+                                         family: str, existing: Optional[dict] = None,
+                                         suffix: str = "") -> dict:
         api_url = vendor.get("proxy_target") or vendor.get("api_url") or ""
-        ep = {"openai": "openai", "anthropic": "anthropic", "google": "google"}.get(family, "openai")
+        ep = family
         block = {
             "npm": self._npm_for_endpoint(ep),
-            "name": vendor.get("name") or self._provider_id(vendor),
+            # One provider slot exists per vendor+key, so the label names both.
+            "name": self._provider_label(vendor, key, suffix),
             "options": {"baseURL": self._normalize_base_url(api_url, ep), "_managed": self.MANAGED_TAG},
             "models": models,
         }
@@ -786,7 +854,7 @@ class OpenCodeAdapter(BackendAdapter):
                 continue
             # Zen free catalog does not require key model inventory
             if not self._is_opencode_zen(v):
-                if (k.get("models") or k.get("disabled_models")) and not get_enabled_models(k):
+                if (k.get("models") or k.get("disabled_models")) and not self.models_for_sync(v, k):
                     continue
             if pid in seen:
                 continue
@@ -971,6 +1039,9 @@ class OpenCodeAdapter(BackendAdapter):
 
     def reconcile(self) -> None:
         """Rebuild managed providers from the best active key per provider."""
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_backend_config, get_enabled_models, get_vendors
         from backends import _scope_key_ids, _scope_vendor_ids
 
@@ -1018,7 +1089,7 @@ class OpenCodeAdapter(BackendAdapter):
                 if not self.should_sync(v, k):
                     continue
                 if not self._is_opencode_zen(v):
-                    if (k.get("models") or k.get("disabled_models")) and not get_enabled_models(k):
+                    if (k.get("models") or k.get("disabled_models")) and not self.models_for_sync(v, k):
                         continue
                 if pid not in desired:
                     desired[pid] = (v, k)

@@ -60,6 +60,9 @@ class AntigravityAdapter(BackendAdapter):
             json.dump(settings, f, indent=2)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         best = self.pick_syncable_key(providers={"google", "gemini"})
         if best:
             self.on_key_added(best[0], best[1])

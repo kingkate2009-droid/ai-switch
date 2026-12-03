@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-from backends.base import BackendAdapter
+from backends.base import BackendAdapter, is_forced_key, provider_label
 
 log = logging.getLogger(__name__)
 
@@ -225,10 +225,12 @@ def _base_url(vendor: dict) -> str:
     return raw + "/v1"
 
 
-def _provider_entry(vendor: dict, api_key: str = "") -> dict:
-    """Build a Codex model_providers.* entry for a vendor."""
+def _provider_entry(vendor: dict, api_key: str = "", key: dict = None) -> dict:
+    """Build a Codex model_providers.* entry for a vendor (or one of its keys)."""
     entry = {
-        "name": vendor.get("name") or vendor.get("provider") or "Custom",
+        # Per-key slots include the key name; a bare vendor name made several
+        # keys of one vendor look identical in Codex's model picker.
+        "name": provider_label(vendor, key),
         "base_url": _base_url(vendor),
         "wire_api": _wire_api_for_vendor(vendor),
     }
@@ -264,13 +266,14 @@ def _is_gpt_related_model(model_id: str) -> bool:
 
 def _vendor_all_models(vendor: dict) -> list[str]:
     """All known model ids from enabled keys (default model first)."""
-    from core.data import get_enabled_models
+    from core.data import get_enabled_models, list_model_ids
 
     out, seen = [], set()
     for k in vendor.get("keys") or []:
         if k.get("enabled") is False or not k.get("api_key"):
             continue
-        ids = list(get_enabled_models(k))
+        forced = is_forced_key(str(vendor.get("id") or ""), str(k.get("id") or ""))
+        ids = list(list_model_ids(k) if forced else get_enabled_models(k))
         dm = (k.get("default_model") or "").strip()
         if dm:
             ids = [dm] + [x for x in ids if x != dm]
@@ -301,7 +304,8 @@ def _vendor_codex_models(vendor: dict) -> list[str]:
 
 def _vendor_is_codex_switchable(vendor: dict) -> bool:
     """Vendors with OpenAI-compatible endpoint + enabled key (or GPT model inventory)."""
-    if not _base_url(vendor):
+    from core.endpoints import pinned_openai_endpoint
+    if pinned_openai_endpoint(vendor) == 'openai_chat' or not _base_url(vendor):
         return False
     has_key = any(
         k.get("enabled") is not False and k.get("api_key")
@@ -316,7 +320,7 @@ def _vendor_is_codex_switchable(vendor: dict) -> bool:
     ep = (vendor.get("endpoint_type") or "").lower()
     prov = (vendor.get("provider") or "").lower()
     url = _base_url(vendor).lower()
-    if ep in ("openai", "") or prov in ("openai",) or "api.openai.com" in url or "/v1" in url:
+    if pinned_openai_endpoint(vendor) == 'openai_responses' or ep in ("openai", "") or prov in ("openai",) or "api.openai.com" in url or "/v1" in url:
         return True
     # Any vendor that already has a scanned model inventory can be tried
     if _vendor_all_models(vendor):
@@ -432,7 +436,7 @@ class CodexCliAdapter(BackendAdapter):
             self._save_config(cfg)
 
     def on_key_added(self, vendor: dict, key: dict) -> None:
-        if not key.get("api_key") or not key.get("enabled", True):
+        if not key.get("api_key") or not key.get("enabled", True) or not _vendor_is_codex_switchable(vendor):
             return
         # Only write provider catalog entry. Do NOT hijack active auth/provider
         # unless this vendor is already the active model_provider (or none set).
@@ -472,6 +476,9 @@ class CodexCliAdapter(BackendAdapter):
         self._remove_vendor_from_config(vendor["id"])
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_vendors, get_backend_config
 
         if get_backend_config(self.name).get("disabled"):
@@ -494,17 +501,16 @@ class CodexCliAdapter(BackendAdapter):
                     continue
                 if not self.should_sync(v, k):
                     continue
-                from core.data import get_enabled_models
-                emodels = list(get_enabled_models(k))
+                emodels = self.models_for_sync(v, k)
                 # skip a key whose inventory is known but has no Codex-compatible model
-                if emodels and not self.filter_model_ids(v, k, emodels):
+                if (k.get("models") or isinstance(k.get("sync_models"), list)) and not emodels:
                     continue
                 pid = _key_provider_id(v, k)
                 valid_ids.add(pid)
                 if base_url:
-                    providers[pid] = _provider_entry(v, k.get("api_key") or "")
+                    providers[pid] = _provider_entry(v, k.get("api_key") or "", k)
             # Keep a bare vendor-level slot for the "active provider" concept.
-            if base_url:
+            if base_url and any(_key_provider_id(v, k) in valid_ids for k in v.get('keys') or []):
                 bare = _provider_id(v["id"])
                 if bare not in valid_ids:
                     valid_ids.add(bare)
@@ -749,7 +755,7 @@ class CodexCliAdapter(BackendAdapter):
                 "name": pdata.get("name") or (vendor.get("name") if vendor else pid),
                 "base_url": pdata.get("base_url") or "",
                 "env_key": pdata.get("env_key") or "",
-                "wire_api": pdata.get("wire_api") or "chat",
+                "wire_api": pdata.get("wire_api") or "responses",
                 "vendor_id": str(vid),
                 "vendor_name": (vendor.get("name") if vendor else "") or "",
                 "models": gpt_models,

@@ -1,6 +1,6 @@
 {
   "name": "@kingkate/ai-switch",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Local AI API Key hub — change once, every tool works",
   "main": "run.py",
   "bin": {
@@ -37,6 +37,7 @@
     "templates/",
     "static/",
     "locales/",
+    "browser-extension/",
     "requirements.txt",
     "VERSION",
     "!**/__pycache__/**",

@@ -11,6 +11,7 @@ log = logging.getLogger(__name__)
 
 _stop = threading.Event()
 _pause = threading.Event()  # set = paused (skip runs, keep thread)
+_wake = threading.Event()
 _thread: Optional[threading.Thread] = None
 _lock = threading.Lock()
 _run_lock = threading.Lock()
@@ -222,39 +223,52 @@ def _loop() -> None:
 
             if not enabled:
                 _set_next_run(None)
-                _stop.wait(5)
+                _wake.wait(5)
+                _wake.clear()
                 continue
 
             if _pause.is_set():
                 _set_next_run(None)
-                _stop.wait(2)
+                _wake.wait(2)
+                _wake.clear()
                 continue
 
             if initial_wait:
                 initial_wait = False
-                _set_next_run(interval)
-                if _stop.wait(interval):
+                # Recover overdue keys shortly after restart, rather than
+                # postponing them by another full configured interval.
+                _set_next_run(5)
+                _wake.wait(5)
+                _wake.clear()
+                if _stop.is_set():
                     return
                 continue
 
             log.info("Scheduled health check starting (base interval=%ss, due-only)", interval)
             # only_due: keys with consecutive ok/fail streaks use longer next_check_at
             run_health_check(source="scheduled", include_disabled=True, only_due=True)
-            _set_next_run(interval)
-            # wait base interval, interruptible; per-key adaptive skips inside check_all_keys
-            _stop.wait(interval)
+            # Per-key next_check_at controls probe frequency. A short dispatcher
+            # tick also honours adaptive intervals shorter than the base and
+            # promptly resumes keys deferred by the round deadline.
+            _set_next_run(min(interval, 60))
+            _wake.wait(min(interval, 60))
+            _wake.clear()
         except Exception as e:
             log.warning("Scheduler loop error: %s", e)
             _state["last_error"] = str(e)[:300]
-            _stop.wait(10)
+            _wake.wait(10)
+            _wake.clear()
 
 
 def start_scheduler() -> None:
     global _thread
     with _lock:
         if _thread and _thread.is_alive():
+            _stop.clear()
+            _wake.set()
             return
         _stop.clear()
+        _wake.clear()
         _thread = threading.Thread(target=_loop, name="ai-switch-health-scheduler", daemon=True)
         _thread.start()
         _state["thread_started_at"] = _now_iso()
@@ -263,18 +277,21 @@ def start_scheduler() -> None:
 
 def stop_scheduler() -> None:
     _stop.set()
+    _wake.set()
 
 
 def restart_scheduler() -> None:
     """Ensure thread is running; loop re-reads settings."""
-    stop_scheduler()
-    time.sleep(0.05)
+    # The loop re-reads settings. Stopping then sleeping briefly could leave
+    # a live thread with _stop set, so start_scheduler refused to replace it.
     start_scheduler()
+    _wake.set()
 
 
 def pause_scheduler() -> dict:
     """Temporarily pause scheduled runs (does not change settings)."""
     _pause.set()
+    _wake.set()
     _set_next_run(None)
     return get_status()
 
@@ -282,6 +299,10 @@ def pause_scheduler() -> dict:
 def resume_scheduler() -> dict:
     """Resume after pause; does not force-enable settings."""
     _pause.clear()
+    from core.data import get_settings
+    if (get_settings() or {}).get("health_check_enabled"):
+        start_scheduler()
+    _wake.set()
     return get_status()
 
 
@@ -304,6 +325,7 @@ def enable_monitoring(*, interval: Optional[int] = None) -> dict:
     _pause.clear()
     if not is_thread_alive():
         start_scheduler()
+    _wake.set()
     # set approximate next run
     s = get_settings() or {}
     iv = int(s.get("check_interval_seconds") or 300)
@@ -316,13 +338,32 @@ def disable_monitoring() -> dict:
     """Turn off scheduled health checks; keep thread for quick re-enable."""
     from core.data import update_settings
     update_settings(health_check_enabled=False)
+    _wake.set()
     _set_next_run(None)
     return get_status()
 
 
-def get_status() -> dict:
+def get_status(*, storage_status: Optional[dict] = None) -> dict:
     from core.data import get_settings
-    settings = get_settings() or {}
+    # A status probe must remain useful while another process holds SQLite.
+    # Callers that already ran the bounded storage probe can avoid a second
+    # blocking document read and still report thread liveness accurately.
+    storage_available = storage_status is None or (
+        storage_status.get("responsive") and storage_status.get("readable")
+    )
+    if not storage_available:
+        settings = {}
+    else:
+        try:
+            settings = get_settings() or {}
+        except Exception as exc:
+            settings = {}
+            if storage_status is None:
+                storage_status = {
+                    "responsive": False,
+                    "readable": False,
+                    "error": str(exc)[:200],
+                }
     enabled = bool(settings.get("health_check_enabled"))
     interval = int(settings.get("check_interval_seconds") or 300)
     if interval < 60:
@@ -330,7 +371,10 @@ def get_status() -> dict:
     paused = _pause.is_set()
     alive = is_thread_alive()
     # derive human state
-    if _state.get("running_now"):
+    storage_unavailable = bool(storage_status is not None and not storage_available)
+    if storage_unavailable:
+        state = "storage_unavailable"
+    elif _state.get("running_now"):
         state = "running"
     elif not enabled:
         state = "stopped"
@@ -361,4 +405,5 @@ def get_status() -> dict:
         "thread_started_at": _state.get("thread_started_at"),
         "health_auto_disable": bool(settings.get("health_auto_disable")),
         "health_auto_failover": bool(settings.get("health_auto_failover")),
+        "storage": storage_status,
     }

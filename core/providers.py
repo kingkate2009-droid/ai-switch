@@ -4,7 +4,7 @@ import threading
 import warnings
 from contextlib import contextmanager
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 from requests.packages.urllib3.exceptions import InsecureRequestWarning
@@ -31,7 +31,11 @@ _session_local = threading.local()
 _extra_headers = threading.local()
 
 
-def set_extra_headers(headers) -> None:
+_PRODUCT_HEADERS = {'User-Agent': 'AI-Switch/2.1 (API compatibility probe)', 'Accept': 'application/json'}
+_WIRE_OWNED = {'authorization', 'api-key', 'x-api-key', 'x-goog-api-key', 'host', 'content-length', 'transfer-encoding', 'connection'}
+
+
+def set_extra_headers(headers, *, provider=None) -> None:
     """Set the vendor's custom request headers for the current thread.
 
     Every probe issued after this call merges these on top of the session's
@@ -41,6 +45,14 @@ def set_extra_headers(headers) -> None:
     _extra_headers.value = {
         str(k): str(v) for k, v in (headers or {}).items() if str(k).strip()
     } or {}
+    _extra_headers.provider = provider
+
+
+def set_probe_vendor(vendor, headers):
+    # Text probes own transport/auth fields; leave unrelated balance and
+    # inventory operations' template contracts alone.
+    set_extra_headers({k:v for k,v in headers.items() if k.lower() not in _WIRE_OWNED},
+                      provider=vendor.get('provider'))
 
 
 def get_extra_headers() -> dict:
@@ -60,10 +72,7 @@ def _new_session() -> requests.Session:
         # Several NewAPI deployments block Requests' default
         # ``python-requests/*`` user agent at their WAF before authentication.
         # Use a stable product UA so probes match normal SDK traffic.
-        s.headers.update({
-            "User-Agent": "AI-Switch/2.1 (API compatibility probe)",
-            "Accept": "application/json",
-        })
+        s.headers.update(_PRODUCT_HEADERS)
         _session_local.session = s
     _apply_extra_headers(s)
     return s
@@ -80,6 +89,7 @@ def _apply_extra_headers(s: requests.Session) -> None:
     for k in list(applied):
         if k not in extra:
             s.headers.pop(k, None)
+    s.headers.update(_PRODUCT_HEADERS)
     for k, v in extra.items():
         s.headers[k] = str(v)
     _session_local.applied_extra = dict(extra)
@@ -476,6 +486,55 @@ def get_provider(provider_id: str) -> Optional[dict]:
     return PROVIDER_MAP.get(provider_id)
 
 
+def chat_key_header(vendor, secret):
+    provider = get_provider(vendor.get('provider') or '') or {}
+    if provider.get('check_type') == 'openai_chat_apikey':
+        return {'api-key': secret}
+    return {'Authorization': 'Bearer ' + secret}
+
+
+def text_wire_headers(endpoint, secret, provider=None, extra=None):
+    """Use the same effective headers for a model probe and interactive text request."""
+    headers = requests.structures.CaseInsensitiveDict(_PRODUCT_HEADERS)
+    headers.update({k:v for k,v in (extra or {}).items() if k.lower() not in _WIRE_OWNED})
+    headers['Content-Type'] = 'application/json'
+    if endpoint == 'openai_chat':
+        headers.update(chat_key_header({'provider':provider}, secret))
+    elif endpoint == 'openai_responses':
+        headers['Authorization'] = 'Bearer ' + secret
+    elif endpoint == 'anthropic_messages':
+        headers.update({'x-api-key':secret, 'anthropic-version':'2023-06-01'})
+    elif endpoint == 'gemini_generate':
+        headers['x-goog-api-key'] = secret
+    else:
+        raise ValueError('Unsupported text endpoint')
+    return dict(headers)
+
+
+def text_wire_url(endpoint, url, model='', *, stream=False):
+    base = normalize_api_url(url)
+    if endpoint == 'openai_responses':
+        return _responses_url(base)
+    if endpoint == 'anthropic_messages':
+        return _anthropic_messages_url(base)
+    if endpoint == 'gemini_generate':
+        if not base.endswith(('/v1','/v1beta')):
+            base += '/v1beta'
+        action = 'streamGenerateContent?alt=sse' if stream else 'generateContent'
+        return base + '/models/' + quote(model.removeprefix('models/'), safe='') + ':' + action
+    if endpoint == 'openai_chat':
+        suffix = '/' if base.endswith(('/v1','/v2','/v3','/v4')) else '/v1/'
+        return base + suffix + wire_path(base, 'chat/completions')
+    raise ValueError('Unsupported text endpoint')
+
+
+def responses_payload(model, input_value):
+    payload = {'input':input_value, 'stream':True, 'store':False}
+    if model:
+        payload['model'] = model
+    return payload
+
+
 def official_vendor_info(vendor: dict) -> dict:
     """Identify direct built-in provider endpoints, not relays using their name."""
     provider = get_provider(str((vendor or {}).get("provider") or "").strip())
@@ -632,12 +691,7 @@ def _requires_agentic_request(body: str) -> bool:
 
 def _probe_chat_completions(url: str, headers: dict, models_to_try: Optional[list[str]] = None) -> tuple:
     # Use the URL as-is if it already contains a version path
-    base = normalize_api_url(url)
-    chat_path = wire_path(url, "chat/completions")
-    if base.endswith(("/v1", "/v2", "/v3", "/v4")):
-        chat_url = base + "/" + chat_path
-    else:
-        chat_url = base + "/v1/" + chat_path
+    chat_url = text_wire_url('openai_chat', url)
 
     base_payload = {
         "messages": [{"role": "user", "content": probe_prompt()}],
@@ -762,7 +816,7 @@ def _probe_responses(url: str, headers: dict, models_to_try: Optional[list[str]]
 
     Prefer streaming SSE so we verify the path Codex actually uses.
     """
-    resp_url = _responses_url(url)
+    resp_url = text_wire_url('openai_responses', url)
     candidates = models_to_try if models_to_try is not None else [
         "gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o4-mini", "o3-mini", "gpt-5-mini",
     ]
@@ -772,12 +826,7 @@ def _probe_responses(url: str, headers: dict, models_to_try: Optional[list[str]]
     try:
         last_err = ""
         for model in candidates:
-            payload = {
-                "input": probe_prompt(),
-                "stream": True,
-            }
-            if model:
-                payload["model"] = model
+            payload = responses_payload(model, probe_prompt())
             r = _new_session().post(
                 resp_url, json=payload, headers=headers, timeout=get_probe_timeout(), stream=True,
             )
@@ -884,12 +933,8 @@ def _anthropic_messages_url(url: str) -> str:
 
 
 def probe_anthropic(url: str, api_key: str, models_to_try: Optional[list[str]] = None) -> tuple:
-    chat_url = _anthropic_messages_url(url)
-    headers = {
-        "x-api-key": api_key,
-        "anthropic-version": "2023-06-01",
-        "Content-Type": "application/json",
-    }
+    chat_url = text_wire_url('anthropic_messages', url)
+    headers = text_wire_headers('anthropic_messages', api_key, extra=get_extra_headers())
     # When a concrete model was supplied, do not silently fall back to another
     # model: model-level endpoint detection must answer for that exact model.
     # Legacy key-level probes (models_to_try=None) retain discovery/fallbacks.
@@ -1008,10 +1053,10 @@ def probe_gemini(url: str, api_key: str, models_to_try: Optional[list[str]] = No
         last_body = ""
         last_code = 0
         for model in candidates:
-            chat_url = base + f"/models/{model}:generateContent?key={api_key}"
+            chat_url = text_wire_url('gemini_generate', base, model)
             r = _new_session().post(chat_url, json={
                 "contents": [{"parts": [{"text": probe_prompt()}]}],
-            }, timeout=get_probe_timeout())
+            }, headers=text_wire_headers('gemini_generate', api_key, extra=get_extra_headers()), timeout=get_probe_timeout())
             last_code = r.status_code
             last_body = r.text[:300]
             if r.status_code == 200:
@@ -1151,7 +1196,12 @@ def probe_openai_images(url: str, api_key: str, model: str = "") -> tuple:
 
 def probe_openai_videos(url: str, api_key: str, model: str = "") -> tuple:
     """Probe video generation-style endpoints (OpenAI / gateway variants)."""
+    from core.video_adapters import adapter_for, moark_url
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if adapter_for(url) == 'moark':
+        return _probe_json_post(moark_url(url, '/v1/async/videos/generations'), headers,
+                                {"prompt": "a cat waving", "model": model},
+                                label=f"videos:async/videos/generations:{model or 'default'}")
     # Try a few common paths used by OpenAI-compatible gateways
     paths = ("videos", "videos/generations", "video/generations")
     last = (False, "No video endpoint")
@@ -1219,12 +1269,10 @@ def probe_single_model_endpoint(endpoint: str, url: str, api_key: str, model: st
     exposes both OpenAI APIs and we need to persist a model×endpoint matrix.
     """
     endpoint = str(endpoint or "").strip().lower()
-    if endpoint == "openai_chat":
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        return _probe_chat_completions(url, headers, [model])
-    if endpoint == "openai_responses":
-        headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-        return _probe_responses(url, headers, [model])
+    if endpoint in ('openai_chat', 'openai_responses'):
+        headers = text_wire_headers(endpoint, api_key, getattr(_extra_headers, 'provider', None), get_extra_headers())
+        probe = _probe_chat_completions if endpoint == 'openai_chat' else _probe_responses
+        return probe(url, headers, [model])
     if endpoint == "anthropic_messages":
         return probe_anthropic(url, api_key, [model])
     if endpoint == "gemini_generate":

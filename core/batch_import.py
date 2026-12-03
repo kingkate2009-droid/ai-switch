@@ -416,7 +416,7 @@ def _try_parse_json(text: str) -> Optional[list[dict]]:
                 _guess_provider_from_url(url) if url else "unknown"
             )
             ep = (item.get("endpoint_type") or item.get("endpoint") or "openai").lower()
-            if ep not in ("openai", "anthropic"):
+            if ep not in ("openai", "openai_chat", "openai_responses", "anthropic"):
                 low = (url or "").lower()
                 ep = "anthropic" if ("/anthropic" in low or "api.anthropic.com" in low) else "openai"
             vendor_name = item.get("vendor") or item.get("vendor_name") or item.get("name") or ""
@@ -488,6 +488,8 @@ def _parse_labeled_records(text: str) -> Optional[list[dict]]:
                 raw_proto = (record.get("protocol") or "").strip()
                 if raw_proto.lower().startswith("anthropic"):
                     ep = "anthropic"
+                elif raw_proto.lower().replace(' ', '_') in ('openai_chat', 'openai_responses'):
+                    ep = raw_proto.lower().replace(' ', '_')
                 elif raw_proto.lower().startswith("openai"):
                     ep = "openai"
                 else:
@@ -540,7 +542,7 @@ def parse_batch_text(text: str) -> list[dict]:
         lower_stripped = stripped.lower()
         if lower_stripped.startswith("endpoint:"):
             ep_type = lower_stripped.split(":", 1)[1].strip()
-            if ep_type in ("openai", "anthropic"):
+            if ep_type in ("openai", "openai_chat", "openai_responses", "anthropic"):
                 pending_endpoint_type = ep_type
             continue
 

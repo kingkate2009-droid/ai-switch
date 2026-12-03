@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from backends.base import BackendAdapter
+from backends.base import BackendAdapter, is_forced_key
 from core.data import get_vendor, get_vendors, add_vendor, add_key, update_key, suggest_key_name
 
 log = logging.getLogger(__name__)
@@ -157,6 +157,14 @@ class OpenClawAdapter(BackendAdapter):
             return {}
         with open(OPENCLAW_CONFIG_PATH) as f:
             raw = f.read()
+        # AI Switch writes this file with ``json.dump``, so the strict JSON
+        # parser handles the common case in ~1ms. json5 is a pure-Python parser
+        # that is roughly two orders of magnitude slower on the same document
+        # and is only needed for hand-edited configs using json5 syntax.
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
         try:
             import json5
             return json5.loads(raw)
@@ -357,18 +365,24 @@ class OpenClawAdapter(BackendAdapter):
         ocp_url = self._ocp_url(api_url, ep) if api_url else ""
         api_type = self._get_api_type_for_vendor(vendor)
         raw_models = models_override if models_override is not None else key.get("models", [])
+        forced = is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or ""))
+        skip_health = bool(key.get("skip_health_monitoring"))
         models = self._normalize_models(
-            raw_models, key.get("default_model", ""), key.get("disabled_models") or [],
-            sync_models=key.get("sync_models"),
+            raw_models, key.get("default_model", ""),
+            [] if (forced or skip_health) else (key.get("disabled_models") or []),
+            sync_models=None if forced else key.get("sync_models"),
             provider_id=provider_id,
         )
         # Endpoint capability is model-scoped.  OpenClaw provider entries use
         # one API format, so keep only models that have a usable endpoint and
         # choose the dominant format for this key (reconcile handles mixed
-        # formats by creating endpoint-specific entries).
+        # formats by creating endpoint-specific entries). An explicit push
+        # writes the whole scanned inventory instead.
         models = [m for m in models if self.selected_model_endpoint(vendor, key, m.get("id", ""))]
-        models = [m for m in models if self._api_type_for_model(vendor, key, m.get("id", ""))]
-        model_formats = {m.get("id"): self._api_type_for_model(vendor, key, m.get("id", "")) for m in models}
+        model_formats = {
+            m.get("id"): self._api_type_for_model(vendor, key, m.get("id", ""), force=forced)
+            for m in models
+        }
 
         # If all known models are disabled, remove from openclaw instead of inventing models
         if not models and (key.get("models") or key.get("disabled_models")):
@@ -473,22 +487,24 @@ class OpenClawAdapter(BackendAdapter):
         self._save_auth_profiles(force_sync=True)
         self._save_agent_models_config(get_vendors())
 
-    def _api_type_for_model(self, vendor: dict, key: dict, model_id: str) -> str:
+    def _api_type_for_model(self, vendor: dict, key: dict, model_id: str,
+                            force: bool = False) -> str:
         endpoint = self.selected_model_endpoint(vendor, key, model_id)
         if endpoint == "anthropic_messages":
             return "anthropic-messages"
         if endpoint == "gemini_generate":
             return "google-generative-ai"
         if endpoint == "openai_responses":
-            # OpenClaw's current config schema has no Responses API type. The
-            # endpoint matrix filters this model before it reaches here.
-            return ""
+            return "openai-responses"
         return "openai-completions"
 
     def _get_api_type_for_vendor(self, vendor: dict) -> str:
         # Kept only for provider-level aggregate compatibility.  Concrete
         # model entries use _api_type_for_model(), never this vendor field.
         provider = str(vendor.get("provider") or "").lower()
+        from core.endpoints import pinned_openai_endpoint
+        if pinned := pinned_openai_endpoint(vendor):
+            return 'openai-responses' if pinned == 'openai_responses' else 'openai-completions'
         if provider in ("anthropic", "claude"):
             return "anthropic-messages"
         if provider in ("google", "gemini"):
@@ -598,6 +614,9 @@ class OpenClawAdapter(BackendAdapter):
             self._save_agent_models_config(get_vendors())
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_backend_config
         if get_backend_config(self.name).get("disabled"):
             return
@@ -612,27 +631,35 @@ class OpenClawAdapter(BackendAdapter):
         new_defaults = {}
 
         from core.health_checker import get_health_cache_snapshot, is_key_backend_syncable
+        from backends.base import _health_max_age_hours
 
         health_cache = get_health_cache_snapshot()
         self._health_cache_snap = health_cache
+        max_age = _health_max_age_hours()
         for v in vendors:
             pname = v["provider"]
             api_type = self._get_api_type_for_vendor(v)
             for k in v.get("keys", []):
                 if not k.get("enabled", True) or not k.get("api_key"):
                     continue
-                # Failed health checks must not remain in OpenClaw config
-                if not is_key_backend_syncable(v["id"], k, cache=health_cache):
+                # Failed health checks must not remain in OpenClaw config, but an
+                # explicit per-key sync skips the verdict entirely.
+                if not is_key_backend_syncable(
+                    v["id"], k, cache=health_cache, max_age_hours=max_age,
+                    force=is_forced_key(str(v["id"]), str(k.get("id") or "")),
+                ):
                     continue
                 if not self.should_sync(v, k):
                     continue
+                forced_key = is_forced_key(str(v.get("id") or ""), str(k.get("id") or ""))
+                ignore_disabled = forced_key or bool(k.get("skip_health_monitoring"))
                 models_list = self._normalize_models(
-                    k.get("models", []), k.get("default_model", ""), k.get("disabled_models") or [],
-                    sync_models=k.get("sync_models"),
+                    k.get("models", []), k.get("default_model", ""),
+                    [] if ignore_disabled else (k.get("disabled_models") or []),
+                    sync_models=None if forced_key else k.get("sync_models"),
                     provider_id=pname,
                 )
                 models_list = [m for m in models_list if self.selected_model_endpoint(v, k, m.get("id", ""))]
-                models_list = [m for m in models_list if self._api_type_for_model(v, k, m.get("id", ""))]
                 # Skip keys whose models were all disabled (kept in system only)
                 if not models_list and (k.get("models") or k.get("disabled_models")):
                     continue
@@ -648,7 +675,9 @@ class OpenClawAdapter(BackendAdapter):
 
                 grouped = {}
                 for model in models_list:
-                    grouped.setdefault(self._api_type_for_model(v, k, model.get("id", "")), []).append(model)
+                    grouped.setdefault(
+                        self._api_type_for_model(v, k, model.get("id", ""), force=forced_key), []
+                    ).append(model)
                 for group_api, group_models in grouped.items():
                     ocp_key = base_ocp_key if len(grouped) == 1 else f"{base_ocp_key}@{group_api.replace('-', '_')}"
                     new_models_provs[ocp_key] = {
@@ -667,7 +696,7 @@ class OpenClawAdapter(BackendAdapter):
                     mid = m["id"]
                     if _is_blocked_openclaw_model(mid, pname):
                         continue
-                    group_api = self._api_type_for_model(v, k, mid)
+                    group_api = self._api_type_for_model(v, k, mid, force=forced_key)
                     group_key = base_ocp_key if len(grouped) == 1 else f"{base_ocp_key}@{group_api.replace('-', '_')}"
                     new_defaults[f"{group_key}/{mid}"] = {}
 
@@ -735,13 +764,15 @@ class OpenClawAdapter(BackendAdapter):
                     continue
                 if not self.should_sync(v, k):
                     continue
+                forced_key = is_forced_key(str(v.get("id") or ""), str(k.get("id") or ""))
+                ignore_disabled = forced_key or bool(k.get("skip_health_monitoring"))
                 models = self._normalize_models(
-                    k.get("models", []), k.get("default_model", ""), k.get("disabled_models") or [],
-                    sync_models=k.get("sync_models"),
+                    k.get("models", []), k.get("default_model", ""),
+                    [] if ignore_disabled else (k.get("disabled_models") or []),
+                    sync_models=None if forced_key else k.get("sync_models"),
                     provider_id=pname,
                 )
                 models = [m for m in models if self.selected_model_endpoint(v, k, m.get("id", ""))]
-                models = [m for m in models if self._api_type_for_model(v, k, m.get("id", ""))]
                 if not models and (k.get("models") or k.get("disabled_models")):
                     continue
                 if not models:
@@ -753,7 +784,7 @@ class OpenClawAdapter(BackendAdapter):
                 selected_formats = {}
                 for model in models:
                     selected_formats.setdefault(
-                        self._api_type_for_model(v, k, model.get("id", "")), []
+                        self._api_type_for_model(v, k, model.get("id", ""), force=forced_key), []
                     ).append(model)
                 for group_api, group_models in selected_formats.items():
                     group_key = ocp_key if len(selected_formats) == 1 else f"{ocp_key}@{group_api.replace('-', '_')}"
@@ -829,8 +860,11 @@ class OpenClawAdapter(BackendAdapter):
             else:
                 endpoint_type = "openai"
 
-            if provider not in by_provider:
-                by_provider[provider] = {
+            endpoint_type = {'openai-responses': 'openai_responses', 'openai-completions': 'openai_chat',
+                             'anthropic-messages': 'anthropic', 'google-generative-ai': 'google'}.get(entry.get('api'), endpoint_type)
+            bucket_id = (provider, endpoint_type, api_url)
+            if bucket_id not in by_provider:
+                by_provider[bucket_id] = {
                     "name": provider.replace("-", " ").title(),
                     "provider": provider,
                     "api_url": api_url or "",
@@ -838,7 +872,7 @@ class OpenClawAdapter(BackendAdapter):
                     "keys": [],
                     "_seen_secrets": set(),
                 }
-            bucket = by_provider[provider]
+            bucket = by_provider[bucket_id]
             if not bucket.get("api_url") and api_url:
                 bucket["api_url"] = api_url
             secret = str(api_key).strip()

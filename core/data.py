@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -7,6 +8,7 @@ import sqlite3
 import threading
 import time
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -22,8 +24,21 @@ _OLD_DATA_DIR = Path.home() / ".openclaw-auto-manager"
 _OLD_DATA_PATH = _OLD_DATA_DIR / "data.json"
 _DATA_LOCK = threading.RLock()
 _SQLITE_INIT_LOCK = threading.Lock()
+_SQLITE_WRITE_LOCK = threading.RLock()
 _USAGE_LOCK = threading.RLock()
 _SQLITE_READY = False
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)) or default)
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(value, maximum))
+
+
+_SQLITE_BUSY_TIMEOUT_MS = _env_int("AI_SWITCH_SQLITE_BUSY_TIMEOUT_MS", 5000, 250, 30000)
+_SQLITE_INIT_TIMEOUT_MS = _env_int("AI_SWITCH_SQLITE_INIT_TIMEOUT_MS", 1500, 250, 10000)
 # Parsed document memo. The main document is multi-MB (endpoint_capabilities
 # dominate), and hot paths such as backend reconcile call _load_data() hundreds
 # of times per push. Without this every call reopens SQLite and json.loads the
@@ -60,12 +75,28 @@ def _ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _sqlite_connection() -> sqlite3.Connection:
+def _sqlite_connection(*, configure: bool = False, timeout_ms: Optional[int] = None) -> sqlite3.Connection:
     _ensure_dirs()
-    conn = sqlite3.connect(str(SQLITE_PATH), timeout=30, isolation_level=None)
-    conn.execute("PRAGMA busy_timeout=30000")
-    conn.execute("PRAGMA journal_mode=WAL")
+    busy_ms = max(1, int(timeout_ms if timeout_ms is not None else _SQLITE_BUSY_TIMEOUT_MS))
+    conn = sqlite3.connect(str(SQLITE_PATH), timeout=busy_ms / 1000, isolation_level=None)
+    conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+    # synchronous is connection-local and does not require a schema lock.
     conn.execute("PRAGMA synchronous=FULL")
+    # Changing journal_mode is itself a locking operation. Do it once while
+    # initializing the store instead of on every short-lived connection. A
+    # process can still arrive during another process's first-time WAL switch,
+    # so retry the bounded operation rather than failing startup immediately.
+    if configure:
+        deadline = time.monotonic() + busy_ms / 1000
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
+                    conn.close()
+                    raise
+                time.sleep(0.025)
     return conn
 
 
@@ -85,14 +116,75 @@ def load_kv_payload(key: str, default=None):
 def save_kv_payload(key: str, payload) -> None:
     """Write/overwrite a JSON payload row in the SQLite app_state table."""
     _ensure_sqlite()
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with _SQLITE_WRITE_LOCK:
+        conn = _sqlite_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state(key, payload) VALUES(?, ?)",
+                (key, encoded),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+@contextmanager
+def edit_kv_payload(key, default):
+    """Edit one JSON container in place, atomically across workers. No nested writes."""
+    _ensure_sqlite()
     conn = _sqlite_connection()
     try:
-        conn.execute(
-            "INSERT OR REPLACE INTO app_state(key, payload) VALUES(?, ?)",
-            (key, json.dumps(payload, ensure_ascii=False, separators=(",", ":"))),
-        )
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT payload FROM app_state WHERE key=?', (key,)).fetchone()
+        value = json.loads(row[0]) if row else default
+        yield value
+        conn.execute('INSERT OR REPLACE INTO app_state(key,payload) VALUES(?,?)',
+                     (key, json.dumps(value, ensure_ascii=False, separators=(',', ':'))))
+        conn.commit()
     finally:
-        conn.close()
+        conn.close()  # rolls back on exception
+
+
+def compare_and_swap_kv_payload(key: str, expected, replacement, *, refresh_lease: Optional[tuple[str, str]] = None) -> bool:
+    """Atomically replace a JSON KV row only if it still matches ``expected``.
+
+    The comparison and write share one ``BEGIN IMMEDIATE`` transaction, which
+    lets credential refresh paths reject a stale read even when another process
+    imports or edits the same account concurrently. A fenced refresh must
+    still own an unexpired lease in the same transaction as the write.
+    """
+    if not isinstance(key, str) or not key:
+        raise ValueError("key must be a nonempty string")
+    expected_json = json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
+    replacement_json = json.dumps(replacement, ensure_ascii=False, separators=(",", ":"))
+    _ensure_sqlite()
+    with _SQLITE_WRITE_LOCK:
+        conn = _sqlite_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT payload FROM app_state WHERE key=?", (key,)).fetchone()
+            if row is None or row[0] != expected_json:
+                conn.rollback()
+                return False
+            if refresh_lease is not None and not conn.execute(
+                "SELECT 1 FROM account_refresh_leases WHERE lease_key=? AND owner=? AND expires_at>?",
+                (*refresh_lease, time.time()),
+            ).fetchone():
+                conn.rollback()
+                return False
+            conn.execute("UPDATE app_state SET payload=? WHERE key=?", (replacement_json, key))
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def _valid_json_source() -> tuple[dict, str]:
@@ -134,13 +226,42 @@ def _ensure_sqlite() -> None:
     with _SQLITE_INIT_LOCK:
         if _SQLITE_READY and SQLITE_PATH.exists():
             return
-        conn = _sqlite_connection()
+        conn = _sqlite_connection(configure=True, timeout_ms=_SQLITE_INIT_TIMEOUT_MS)
         try:
+            # Keep schema creation and the first document visible as one
+            # transaction. A second process must see either a ready store or
+            # a bounded lock error, never a half-initialized document.
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS account_refresh_leases (
+                    lease_key TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                )"""
+            )
+            conn.execute('''CREATE TABLE IF NOT EXISTS media_jobs (
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, claim TEXT UNIQUE NOT NULL, fingerprint TEXT NOT NULL,
+                expires INTEGER NOT NULL, state TEXT NOT NULL, binding TEXT, status INTEGER, mime TEXT, result BLOB)''')
+            conn.execute('CREATE INDEX IF NOT EXISTS media_jobs_expiry ON media_jobs(expires)')
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS account_rotation_history (
+                    event_id TEXT PRIMARY KEY NOT NULL,
+                    provider TEXT NOT NULL,
+                    completed_at REAL NOT NULL CHECK(completed_at >= 0),
+                    from_account_id TEXT NOT NULL,
+                    to_account_id TEXT NOT NULL CHECK(from_account_id <> to_account_id)
+                )"""
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS account_rotation_provider_time "
+                "ON account_rotation_history(provider, completed_at)"
+            )
             row = conn.execute("SELECT payload FROM app_state WHERE key='document'").fetchone()
+            source = ""
+            data = None
             if row is None:
                 data, source = _valid_json_source()
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "INSERT OR REPLACE INTO app_state(key, payload) VALUES('document', ?)",
                     (json.dumps(data, ensure_ascii=False, separators=(",", ":")),),
@@ -149,7 +270,8 @@ def _ensure_sqlite() -> None:
                     "INSERT OR REPLACE INTO app_state(key, payload) VALUES('migration', ?)",
                     (json.dumps({"source": source, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, ensure_ascii=False),),
                 )
-                conn.commit()
+            conn.commit()
+            if row is None:
                 log.info("SQLite data store initialized from %s (%d vendors)", source, len(data.get("vendors") or []))
                 # Keep legacy snapshots for manual rollback, but never use them at runtime.
                 for path in [DATA_PATH, *_backup_candidates()]:
@@ -160,10 +282,114 @@ def _ensure_sqlite() -> None:
                                 path.replace(archived)
                         except OSError:
                             pass
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             conn.close()
         _SQLITE_READY = True
         _harden_db_perms()
+
+
+def _validate_refresh_lease_identity(lease_key: str, owner: str) -> None:
+    if not isinstance(lease_key, str) or not lease_key or len(lease_key) > 256:
+        raise ValueError("lease_key must be a nonempty bounded string")
+    if not isinstance(owner, str) or not owner or len(owner) > 256:
+        raise ValueError("owner must be a nonempty bounded string")
+
+
+def _write_account_refresh_lease(lease_key: str, owner: str, ttl_seconds: float, *,
+                                 now: Optional[float], renew: bool) -> bool:
+    _validate_refresh_lease_identity(lease_key, owner)
+    if isinstance(ttl_seconds, bool) or isinstance(now, bool):
+        raise ValueError("lease time must be numeric")
+    try:
+        ttl = float(ttl_seconds)
+        fixed_time = None if now is None else float(now)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("lease time must be numeric") from None
+    if not (0 < ttl <= 3600) or (fixed_time is not None and not math.isfinite(fixed_time)):
+        raise ValueError("lease time is outside the allowed range")
+    _ensure_sqlite()
+    with _SQLITE_WRITE_LOCK:
+        conn = _sqlite_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            # A contender may have waited for SQLite's writer lock. Sample the
+            # clock after obtaining it so the claim doesn't start out expired.
+            current = time.time() if fixed_time is None else fixed_time
+            expires = current + ttl
+            if not math.isfinite(expires) or expires <= current:
+                raise ValueError("lease expiry is outside the allowed range")
+            if renew:
+                cursor = conn.execute(
+                    "UPDATE account_refresh_leases SET expires_at=? WHERE lease_key=? AND owner=? AND expires_at>?",
+                    (expires, lease_key, owner, current),
+                )
+            else:
+                cursor = conn.execute(
+                    """INSERT INTO account_refresh_leases(lease_key, owner, expires_at) VALUES(?, ?, ?)
+                       ON CONFLICT(lease_key) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at
+                       WHERE account_refresh_leases.expires_at<=?""",
+                    (lease_key, owner, expires, current),
+                )
+                if cursor.rowcount:
+                    conn.execute("DELETE FROM account_refresh_leases WHERE expires_at<=?", (current,))
+            conn.commit()
+            return cursor.rowcount == 1
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def acquire_account_refresh_lease(lease_key: str, owner: str, ttl_seconds: float, *, now: Optional[float] = None) -> bool:
+    """Claim an absent or expired lease. Never replace an active owner."""
+    return _write_account_refresh_lease(lease_key, owner, ttl_seconds, now=now, renew=False)
+
+
+def renew_account_refresh_lease(lease_key: str, owner: str, ttl_seconds: float, *, now: Optional[float] = None) -> bool:
+    """Extend a lease without taking over or reviving an expired lease."""
+    return _write_account_refresh_lease(lease_key, owner, ttl_seconds, now=now, renew=True)
+
+
+def account_refresh_lease_is_current(lease_key: str, owner: str) -> bool:
+    """Check current ownership for safe diagnostics; writes must still be fenced."""
+    _validate_refresh_lease_identity(lease_key, owner)
+    _ensure_sqlite()
+    conn = _sqlite_connection()
+    try:
+        return bool(conn.execute(
+            "SELECT 1 FROM account_refresh_leases WHERE lease_key=? AND owner=? AND expires_at>?",
+            (lease_key, owner, time.time()),
+        ).fetchone())
+    finally:
+        conn.close()
+
+
+def release_account_refresh_lease(lease_key: str, owner: str) -> bool:
+    """Release only a lease still owned by this process/request."""
+    _validate_refresh_lease_identity(lease_key, owner)
+    _ensure_sqlite()
+    with _SQLITE_WRITE_LOCK:
+        conn = _sqlite_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "DELETE FROM account_refresh_leases WHERE lease_key=? AND owner=?",
+                (lease_key, owner),
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def _invalidate_doc_cache() -> None:
@@ -205,16 +431,65 @@ def _save_sqlite_document(data: dict) -> None:
     # Drop the parsed-document memo first: any read after this write must see
     # the new payload (covers the failed-write case as well).
     _invalidate_doc_cache()
-    conn = _sqlite_connection()
+    with _SQLITE_WRITE_LOCK:
+        conn = _sqlite_connection()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state(key, payload) VALUES('document', ?)",
+                (json.dumps(data, ensure_ascii=False, separators=(",", ":")),),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def get_storage_status(*, timeout_ms: int = 750) -> dict:
+    """Run a bounded read probe for the SQLite store.
+
+    This deliberately avoids ``_ensure_sqlite`` so a health/status request can
+    report an uninitialized or locked store without waiting on initialization.
+    """
+    started = time.monotonic()
+    path = str(SQLITE_PATH)
+    base = {
+        "path": path,
+        "exists": SQLITE_PATH.exists(),
+        "busy_timeout_ms": max(1, int(timeout_ms)),
+        "responsive": False,
+        "readable": False,
+        "probe_ms": None,
+        "error": None,
+    }
+    if not base["exists"]:
+        base["error"] = "database_not_initialized"
+        return base
+    conn = None
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            "INSERT OR REPLACE INTO app_state(key, payload) VALUES('document', ?)",
-            (json.dumps(data, ensure_ascii=False, separators=(",", ":")),),
-        )
-        conn.commit()
+        conn = _sqlite_connection(timeout_ms=timeout_ms)
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_state'"
+        ).fetchone()
+        if not table:
+            base["error"] = "app_state_table_missing"
+            return base
+        row = conn.execute(
+            "SELECT length(payload) FROM app_state WHERE key='document' LIMIT 1"
+        ).fetchone()
+        base["responsive"] = True
+        base["readable"] = row is not None
+        base["document_bytes"] = int(row[0] or 0) if row else 0
+        return base
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        base["error"] = str(exc)[:200]
+        return base
     finally:
-        conn.close()
+        base["probe_ms"] = round((time.monotonic() - started) * 1000, 1)
+        if conn is not None:
+            conn.close()
 
 
 def _backup_candidates() -> list[Path]:
@@ -586,18 +861,21 @@ def _normalize_tags(raw) -> list[str]:
 def add_vendor(name: str, provider: str, api_url: str, endpoint_type: str = "openai",
                thinking_disabled: bool = False, proxy_target: str = "", tags=None,
                checkin_url: str = "", vtype: str = "", *, headers=None,
+               browser_checkin_enabled: Optional[bool] = None,
                force_new: bool = False) -> dict:
     """Create vendor. Same normalized API URL auto-merges into existing (unless force_new)."""
     url = normalize_api_url(api_url)
     vtype = _normalize_vendor_type(vtype)
     if not force_new and url:
-        existing = find_vendor_by_url(url)
+        existing = find_vendor_by_url(url, endpoint_type=endpoint_type)
         if existing:
             patch = {}
             if name and not (existing.get("name") or "").strip():
                 patch["name"] = name
             if checkin_url and not (existing.get("checkin_url") or "").strip():
                 patch["checkin_url"] = checkin_url
+            if browser_checkin_enabled is not None and "browser_checkin_enabled" not in existing:
+                patch["browser_checkin_enabled"] = browser_checkin_enabled
             if proxy_target and not (existing.get("proxy_target") or "").strip():
                 patch["proxy_target"] = proxy_target
             if tags:
@@ -635,6 +913,8 @@ def add_vendor(name: str, provider: str, api_url: str, endpoint_type: str = "ope
         "thinking_disabled": thinking_disabled,
         "proxy_target": proxy_target,
         "checkin_url": (checkin_url or "").strip(),
+        "checkin_enabled": True,
+        "browser_checkin_enabled": browser_checkin_enabled is not False,
         "tags": _normalize_tags(tags),
         "vtype": vtype,
         "headers": _normalize_headers(headers),
@@ -695,6 +975,7 @@ def record_checkin(vendor_id: str, date: str, entry: dict, keep_days: int = 60) 
             "reward": entry.get("reward"),
             "error": str(entry.get("error") or "")[:300],
             "ts": entry.get("ts") or "",
+            "method": entry.get("method") if entry.get("method") in ('api', 'browser', 'browser_script') else 'unknown',
         }
         if len(log) > keep_days:
             for old in sorted(log.keys())[:-keep_days]:
@@ -707,20 +988,52 @@ def record_checkin(vendor_id: str, date: str, entry: dict, keep_days: int = 60) 
     return None
 
 
+def record_key_checkin(vendor_id: str, key_id: str, date: str, entry: dict, keep_days: int = 60) -> Optional[dict]:
+    """Persist check-in history for one account key without overwriting siblings."""
+    data = _load_data()
+    for vendor in data.get("vendors", []):
+        if str(vendor.get("id")) != str(vendor_id):
+            continue
+        for key in vendor.get("keys", []):
+            if str(key.get("id")) != str(key_id):
+                continue
+            log = key.get("checkin_log") if isinstance(key.get("checkin_log"), dict) else {}
+            log[str(date)] = {
+                "status": str(entry.get("status") or ""),
+                "reward": entry.get("reward"),
+                "error": str(entry.get("error") or "")[:300],
+                "ts": entry.get("ts") or "",
+                "method": entry.get("method") if entry.get("method") in ('api', 'browser', 'browser_script') else 'unknown',
+            }
+            if len(log) > keep_days:
+                for old in sorted(log)[:-keep_days]:
+                    log.pop(old, None)
+            key["checkin_log"] = log
+            if entry.get("status") in ("success", "done"):
+                key["checkin_last"] = str(date)
+            _save_data(data)
+            return key
+    return None
+
+
 def update_vendor(vendor_id: str, **kwargs) -> Optional[dict]:
     data = _load_data()
     for v in data["vendors"]:
         if v["id"] == vendor_id:
-            for key in ("name", "provider", "api_url", "endpoint_type", "thinking_disabled", "proxy_target", "checkin_url", "vtype", "archived", "checkin_last", "checkin_log", "access_token_user_id"):
+            for key in ("name", "provider", "api_url", "endpoint_type", "thinking_disabled", "proxy_target", "checkin_url", "checkin_enabled", "browser_checkin_enabled", "browser_checkin_script", "vtype", "archived", "checkin_last", "checkin_log", "access_token_user_id"):
                 if key in kwargs:
                     if key == "vtype":
                         v[key] = _normalize_vendor_type(kwargs[key])
-                    elif key == "archived":
+                    elif key in ("archived", "checkin_enabled", "browser_checkin_enabled"):
                         v[key] = bool(kwargs[key])
                     elif key == "api_url":
                         v[key] = normalize_api_url(kwargs[key])
                     else:
                         v[key] = kwargs[key]
+            if kwargs.get("checkin_enabled") is False:
+                v["browser_checkin_enabled"] = False
+            elif kwargs.get("browser_checkin_enabled") is True:
+                v["checkin_enabled"] = True
             for key in ("availability", "availability_checked_at"):
                 if key in kwargs:
                     v[key] = kwargs[key]
@@ -799,12 +1112,15 @@ def find_key_anywhere(api_key: str) -> Optional[tuple]:
     return None
 
 
-def find_vendor_by_url(api_url: str) -> Optional[dict]:
+def find_vendor_by_url(api_url: str, *, endpoint_type=None) -> Optional[dict]:
     """Match vendor by normalized API URL (with/without trailing /v1)."""
     want = vendor_url_merge_key(api_url or "")
     if not want:
         return None
+    from core.endpoints import EXTENSION_BUCKETS
     for v in get_vendors():
+        if endpoint_type is not None and EXTENSION_BUCKETS.get(endpoint_type) != EXTENSION_BUCKETS.get(v.get('endpoint_type')):
+            continue
         if vendor_url_merge_key(v.get("api_url") or "") == want:
             return v
     return None
@@ -882,6 +1198,11 @@ def batch_import_entries(entries: list) -> dict:
     Returns {created, errors, focus_vendor_id, pending_health}.
     Each created item may include pending_health=True for newly added keys.
     """
+    from core.endpoints import EXTENSION_BUCKETS, pinned_openai_endpoint
+
+    def contract(v):
+        return EXTENSION_BUCKETS.get(v.get('endpoint_type')) or pinned_openai_endpoint(v)
+
     created: list = []
     errors: list = []
     if not entries:
@@ -898,13 +1219,13 @@ def batch_import_entries(entries: list) -> dict:
 
         # Indexes for O(1) dedupe within this batch + against existing data
         secret_index: dict[str, tuple] = {}
-        url_index: dict[str, dict] = {}
+        url_index: dict[tuple[str, str], dict] = {}
         used_names: set[str] = set()
         for v in vendors:
             used_names.add((v.get("name") or "").strip().lower())
             uk = vendor_url_merge_key(v.get("api_url") or "")
-            if uk and uk not in url_index:
-                url_index[uk] = v
+            if uk:
+                url_index.setdefault((uk, contract(v)), v)
             for k in v.get("keys") or []:
                 sec = _norm_secret(k.get("api_key") or "")
                 if sec and sec not in secret_index:
@@ -918,7 +1239,7 @@ def batch_import_entries(entries: list) -> dict:
                 f"key-{(api_key[-4:] if len(api_key) >= 4 else api_key)}" if api_key else "key"
             )
             endpoint_type = (entry.get("endpoint_type") or "openai").strip().lower() or "openai"
-            if endpoint_type not in ("openai", "anthropic"):
+            if endpoint_type not in ("openai", "openai_chat", "openai_responses", "anthropic", *EXTENSION_BUCKETS):
                 endpoint_type = "anthropic" if (
                     "/anthropic" in api_url.lower() or "api.anthropic.com" in api_url.lower()
                 ) else "openai"
@@ -950,7 +1271,8 @@ def batch_import_entries(entries: list) -> dict:
                 continue
 
             uk = vendor_url_merge_key(api_url)
-            vendor = url_index.get(uk) if uk else None
+            url_slot = (uk, contract({'endpoint_type': endpoint_type}))
+            vendor = url_index.get(url_slot) if uk else None
             if not vendor:
                 base_name = vendor_name
                 if not base_name:
@@ -981,7 +1303,7 @@ def batch_import_entries(entries: list) -> dict:
                 }
                 vendors.append(vendor)
                 if uk:
-                    url_index[uk] = vendor
+                    url_index[url_slot] = vendor
             else:
                 # light in-place updates (no extra disk write)
                 if vendor_name and vendor_name != vendor.get("name"):
@@ -1043,8 +1365,11 @@ _KEY_FIELDS = (
     "name", "api_key", "enabled", "models", "default_model",
     "check_model",  # primary model for health / scheduled checks; empty = auto (legacy single)
     "check_models",  # multiple primary models for health checks; empty = auto
-    "disabled_models", "sync_models", "model_health", "endpoint_capabilities", "quality_scores", "notes", "role",
+    "disabled_models", "sync_models", "model_health", "endpoint_capabilities", "model_metadata", "quality_scores", "notes", "role",
     "archived",
+    "skip_health_monitoring",  # bool, default False — opt this key out of global health monitoring
+    "fetch_models",  # bool, default True; False uses this key's manual inventory
+    "model_aliases",  # model ID -> display name, scoped to this key
     "access_token",  # optional system token used only for relay balance lookups (New API / One API)
     "access_token_user_id",  # New-Api-User header for sites that scope the token to a user
 )
@@ -1073,17 +1398,29 @@ def list_model_ids(key: dict) -> list[str]:
             seen.add(mid)
             out.append(mid)
     dm = key.get("default_model") or ""
-    if dm and dm not in seen:
+    if dm and dm not in seen and key.get("fetch_models") is not False:
         out.append(str(dm))
     return out
 
 
 def get_enabled_models(key: dict) -> list[str]:
-    """Models that should be synced; explicit sync_models wins over disabled flags."""
+    """Models that should be synced; explicit sync_models wins over disabled flags.
+
+    A key with ``skip_health_monitoring`` is not probed by health checks, so the
+    ``disabled_models`` flags those checks wrote must not keep its inventory out
+    of engines: the whole fetched model list is usable. An explicit
+    ``sync_models`` selection is still honoured (that is a user choice, not a
+    health verdict).
+    """
     ids = list_model_ids(key)
     if not ids:
         return []
     selected = key.get("sync_models")
+    if key.get("skip_health_monitoring"):
+        if isinstance(selected, list):
+            wanted = {model_id_of(m) for m in selected}
+            return [m for m in ids if m in wanted]
+        return ids
     disabled = set(key.get("disabled_models") or [])
     if isinstance(selected, list):
         wanted = {model_id_of(m) for m in selected}
@@ -1224,6 +1561,18 @@ def _apply_key_fields(k: dict, kwargs: dict) -> None:
         val = kwargs[key]
         if key == "notes":
             val = str(val or "")[:500]
+        elif key in ("skip_health_monitoring", "fetch_models"):
+            val = bool(val)
+        elif key == "model_aliases":
+            # Patch individual aliases without losing edits to other models.
+            aliases = dict(k.get(key) or {})
+            for mid, alias in (val or {}).items():
+                mid, alias = str(mid).strip(), str(alias or "").strip()
+                if alias:
+                    aliases[mid] = alias
+                else:
+                    aliases.pop(mid, None)
+            val = aliases
         elif key in ("access_token", "access_token_user_id"):
             val = str(val or "").strip()
         elif key == "sync_models":
@@ -1238,7 +1587,7 @@ def _apply_key_fields(k: dict, kwargs: dict) -> None:
                 val = list(dict.fromkeys(model_id_of(m) for m in val if model_id_of(m)))
         elif key == "role":
             val = _normalize_role(val)
-        elif key in ("endpoint_capabilities", "model_health", "quality_scores") and isinstance(val, dict):
+        elif key in ("endpoint_capabilities", "model_health", "model_metadata", "quality_scores") and isinstance(val, dict):
             # Merge maps so bulk health can patch only probed models without
             # wiping the rest of the inventory classification/history.
             # Explicit empty dict still clears (used when key-level probe fails).
@@ -1834,6 +2183,7 @@ def get_models_catalog(endpoint: str = None, modality: str = None, vtype: str = 
         model_is_verified_usable,
         model_modality,
         model_state,
+        model_capability_record,
     )
     from core.health_checker import get_all_health_status
     from core.providers import official_vendor_info
@@ -1877,11 +2227,19 @@ def get_models_catalog(endpoint: str = None, modality: str = None, vtype: str = 
                     "modalities": set(),
                     "_vendors": set(),
                     "_loc_by_vendor": {},
+                    "capabilities": model_capability_record(v, k, mid),
+                    "capability_sources": [],
                 })
                 rec["key_count"] += 1
                 rec["_vendors"].add(vid)
                 verified = model_is_verified_usable(k, mid)
                 model_on = enabled_key and mid not in disabled and verified
+                capability = model_capability_record(v, k, mid)
+                rec["capability_sources"].append({
+                    "vendor_id": vid,
+                    "key_id": kid,
+                    "capabilities": capability,
+                })
                 if model_on:
                     rec["enabled_count"] += 1
                 # Probed / effective endpoints
@@ -1925,6 +2283,7 @@ def get_models_catalog(endpoint: str = None, modality: str = None, vtype: str = 
                         "classified_endpoints": list(classified),
                         **official,
                         "key_count": 1,
+                        "capabilities": capability,
                     }
                 else:
                     prev["key_count"] = int(prev.get("key_count") or 1) + 1
@@ -1942,6 +2301,8 @@ def get_models_catalog(endpoint: str = None, modality: str = None, vtype: str = 
                         if ep not in cmerged:
                             cmerged.append(ep)
                     prev["classified_endpoints"] = cmerged
+                    if model_on and not prev.get("model_enabled"):
+                        prev["capabilities"] = capability
     items = []
     chat_set = set(CHAT_ENDPOINTS)
     for mid, rec in by_model.items():
@@ -1964,6 +2325,8 @@ def get_models_catalog(endpoint: str = None, modality: str = None, vtype: str = 
         rec["classified_endpoints"] = classified_endpoints or list(endpoints)
         rec["modalities"] = modalities
         rec["modality"] = modalities[0] if len(modalities) == 1 else (model_modality(mid))
+        sources = rec.pop("capability_sources", [])
+        rec["capability_sources"] = sources
         if want_endpoints:
             have = set(endpoints) | set(classified_endpoints)
             # Chat family: any chat protocol matches any chat filter tag
@@ -2086,15 +2449,34 @@ def save_backend_config(backend_name: str, config: dict) -> None:
 
 
 def add_usage_record(record: dict) -> dict:
-    records = _load_usage_raw()
-    record["id"] = _next_id(records)
     if "success" not in record:
         record["success"] = True
     if "status_code" not in record:
         record["status_code"] = 200 if record.get("success", True) else 500
-    records.append(record)
-    _save_usage_raw(records)
+    _append_usage_records([record])
     return record
+
+
+def _append_usage_records(new_records: list[dict], *, deduplicate: bool = False) -> tuple[int, int]:
+    """Append without replacing records written while an import was scanning."""
+    with _USAGE_LOCK:
+        _load_usage_raw()  # migrate legacy storage before editing the canonical row
+        with edit_kv_payload("usage", {"format": "ai-switch-usage", "version": 1, "records": []}) as payload:
+            records = payload if isinstance(payload, list) else payload.setdefault("records", [])
+            seen = {str(r.get("source_id")) for r in records if r.get("source_id")} if deduplicate else set()
+            next_id = int(_next_id(records))
+            added = 0
+            for record in new_records:
+                sid = str(record.get("source_id") or "")
+                if deduplicate and sid and sid in seen:
+                    continue
+                record["id"] = str(next_id)
+                next_id += 1
+                records.append(record)
+                added += 1
+                if deduplicate and sid:
+                    seen.add(sid)
+            return added, len(records)
 
 
 _FAKE_SAMPLE_MODELS = {
@@ -2330,6 +2712,13 @@ def get_usage_summary(from_ts: str = "", to_ts: str = "",
                 "total_tokens": 0,
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
+                "cached_input_tokens": 0,
+                "cache_write_input_tokens": 0,
+                "cost_estimated": False,
+                "cost_has_unpriced_cache": False,
+                "cost_estimated_count": 0,
+                "cost_reported_count": 0,
+                "unpriced_cache_tokens": 0,
                 "total_cost": 0.0,
                 "count": 0,
                 "success_count": 0,
@@ -2339,6 +2728,15 @@ def get_usage_summary(from_ts: str = "", to_ts: str = "",
         g["total_tokens"] += r.get("total_tokens", 0) or 0
         g["prompt_tokens"] += r.get("prompt_tokens", 0) or 0
         g["completion_tokens"] += r.get("completion_tokens", 0) or 0
+        if r.get("source") == "codex_cli":
+            g["cached_input_tokens"] += r.get("cached_input_tokens") or 0
+            g["cache_write_input_tokens"] += r.get("cache_write_input_tokens") or 0
+            g["cost_has_unpriced_cache"] = bool(g["cached_input_tokens"] or g["cache_write_input_tokens"])
+        g["cost_estimated"] |= bool(r.get("_cost_estimated"))
+        g["cost_estimated_count"] += int(bool(r.get("_cost_estimated")))
+        g["cost_reported_count"] += int(bool(r.get("_cost_reported")))
+        if r.get("source") == "codex_cli":
+            g["unpriced_cache_tokens"] += (r.get("cached_input_tokens") or 0) + (r.get("cache_write_input_tokens") or 0)
         g["total_cost"] += r.get("cost", 0) or 0
         g["count"] += 1
         ok = r.get("success", True)
@@ -2385,6 +2783,13 @@ def get_usage_summary(from_ts: str = "", to_ts: str = "",
                 m["total_tokens"] += g["total_tokens"]
                 m["prompt_tokens"] += g["prompt_tokens"]
                 m["completion_tokens"] += g["completion_tokens"]
+                m["cached_input_tokens"] += g["cached_input_tokens"]
+                m["cache_write_input_tokens"] += g["cache_write_input_tokens"]
+                m["cost_estimated"] |= g["cost_estimated"]
+                m["cost_has_unpriced_cache"] |= g["cost_has_unpriced_cache"]
+                m["cost_estimated_count"] += g["cost_estimated_count"]
+                m["cost_reported_count"] += g["cost_reported_count"]
+                m["unpriced_cache_tokens"] += g["unpriced_cache_tokens"]
                 m["total_cost"] = round(m["total_cost"] + g["total_cost"], 6)
                 m["count"] += g["count"]
                 m["success_count"] += g["success_count"]
@@ -2418,6 +2823,11 @@ def export_backup(*, password: str = "") -> dict:
             "accounts": oauth_accounts,
         },
     }
+    try:
+        from core.gateway import export_config
+        payload["data"]["gateway"] = export_config()
+    except Exception:
+        log.exception("failed to export gateway configuration")
     pwd = (password or "").strip()
     if pwd:
         from core.crypto_backup import encrypt_payload
@@ -2474,10 +2884,15 @@ def import_backup(payload: dict, *, mode: str = "merge", password: str = "") -> 
                 import_accounts(body["accounts"])
             except Exception:
                 log.exception("failed to import oauth accounts from backup")
+        gateway_result = {}
+        if isinstance(body.get("gateway"), dict):
+            from core.gateway import import_config
+            gateway_result = import_config(body["gateway"], mode="replace", source_vendors=vendors_in or [])
         return {
             "mode": "replace",
             "vendors": len(data.get("vendors") or []),
             "keys": sum(len(v.get("keys") or []) for v in (data.get("vendors") or [])),
+            **gateway_result,
         }
 
     # merge
@@ -2551,6 +2966,11 @@ def import_backup(payload: dict, *, mode: str = "merge", password: str = "") -> 
         except Exception:
             log.exception("failed to import oauth accounts from backup")
 
+    gateway_result = {}
+    if isinstance(body.get("gateway"), dict):
+        from core.gateway import import_config
+        gateway_result = import_config(body["gateway"], mode="merge", source_vendors=vendors_in or [])
+
     return {
         "mode": "merge",
         "vendors_added": added_v,
@@ -2558,6 +2978,7 @@ def import_backup(payload: dict, *, mode: str = "merge", password: str = "") -> 
         "keys_skipped": skipped_k,
         "accounts_added": accounts_added,
         "accounts_updated": accounts_updated,
+        **gateway_result,
     }
 
 

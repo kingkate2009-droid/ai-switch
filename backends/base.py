@@ -2,10 +2,21 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
 from core.data import get_backend_config
+
+
+# Installation probe results are expensive (each one may spawn `--version`
+# subprocesses). A reconcile asks every adapter once per push, and a single-key
+# sync currently promotes to a full reconcile, so cache the verdict briefly
+# instead of re-probing the machine on every click.
+_INSTALL_TTL_SECONDS = 30.0
+_install_cache: dict[str, tuple[float, bool]] = {}
+_install_cache_lock = threading.Lock()
 
 
 # Install forms a backend product may take
@@ -479,11 +490,148 @@ def vscode_extension_installed(*extension_id_prefixes: str) -> bool:
     return False
 
 
+# -- per-reconcile syncable-key cache ---------------------------------------
+#
+# ``iter_syncable_keys`` needs a health verdict plus a model-usability check per
+# key. Adapters call ``pick_syncable_key`` once per vendor, so recomputing the
+# list each time turns one reconcile into an O(vendors x keys) scan (measured:
+# ~18,700 key evaluations per push). The list is identical for every adapter in
+# a round, so build it once and share it.
+
+_round_lock = threading.Lock()
+_round_depth = 0
+_round_pairs = None
+
+
+def begin_syncable_round() -> None:
+    """Start a reconcile round; the syncable-key list is computed lazily once."""
+    global _round_depth, _round_pairs
+    with _round_lock:
+        _round_depth += 1
+        if _round_depth == 1:
+            _round_pairs = None
+
+
+def end_syncable_round() -> None:
+    """End a reconcile round and drop the cached list."""
+    global _round_depth, _round_pairs
+    with _round_lock:
+        _round_depth = max(0, _round_depth - 1)
+        if _round_depth == 0:
+            _round_pairs = None
+
+
+def reset_syncable_round_cache() -> None:
+    """Force the next ``iter_syncable_keys`` call to rescan."""
+    global _round_pairs
+    with _round_lock:
+        _round_pairs = None
+
+
+def _health_max_age_hours() -> float | None:
+    """Health freshness window used when deciding what to write to engines.
+
+    Inside a reconcile round the push is user-triggered, so the latest known
+    verdict is used as-is (``None`` = no age cutoff). Otherwise the 24h upkeep
+    window applies, so abandoned keys stop being written automatically.
+    """
+    with _round_lock:
+        return None if _round_depth > 0 else 24
+
+
+def _forced_scope() -> tuple[set, set]:
+    """(key ids, vendor ids) the user explicitly asked to sync this round.
+
+    Kept separate from ``_tls.vendor_ids`` / ``_tls.key_ids`` because scoped
+    pushes are promoted to a full reconcile for safety; the *intent* still has
+    to survive so those keys skip health verdicts.
+    """
+    from backends import _tls
+    return (
+        getattr(_tls, "force_keys", None) or set(),
+        getattr(_tls, "force_vendors", None) or set(),
+    )
+
+
+def is_forced_key(vendor_id: str, key_id: str) -> bool:
+    """True when this key was explicitly requested (per-key "sync" button)."""
+    keys, vendors = _forced_scope()
+    if keys and f"{vendor_id}:{key_id}" in keys:
+        return True
+    return bool(vendors and str(vendor_id) in vendors)
+
+
+def provider_label(vendor: dict, key: dict = None) -> str:
+    """Human label for a provider slot: ``<vendor> · <key>``.
+
+    Engines that get one provider slot per vendor+key (OpenCode, Codex CLI)
+    must label the slot with both halves — a bare key name ("key-kqww") hides
+    which vendor it belongs to, and a bare vendor name makes several keys of
+    one vendor indistinguishable in the model picker.
+    """
+    vname = str((vendor or {}).get("name") or (vendor or {}).get("provider") or "").strip()
+    if not vname:
+        vname = str((vendor or {}).get("id") or "custom").strip() or "custom"
+    if not key:
+        return vname
+    kname = str(key.get("name") or key.get("id") or "").strip()
+    if kname and kname.lower() != vname.lower():
+        return f"{vname} · {kname}"
+    return vname
+
+
+def _scan_syncable_keys() -> list:
+    from core.data import get_vendors
+    from core.health_checker import get_health_cache_snapshot, is_key_backend_syncable
+    from backends import _scope_vendor_ids, _scope_key_ids
+
+    cache = get_health_cache_snapshot()
+    max_age = _health_max_age_hours()
+    vendor_scope = _scope_vendor_ids()
+    key_scope = _scope_key_ids()
+    pairs = []
+    for v in get_vendors():
+        vid = str(v.get("id") or "")
+        if vendor_scope is not None and vid not in vendor_scope:
+            continue
+        for k in v.get("keys") or []:
+            kid = str(k.get("id") or "")
+            if key_scope is not None and f"{vid}:{kid}" not in key_scope:
+                continue
+            if not k.get("api_key") or k.get("enabled") is False:
+                continue
+            if not is_key_backend_syncable(
+                vid, k, cache=cache, max_age_hours=max_age,
+                force=is_forced_key(vid, kid),
+            ):
+                continue
+            pairs.append((v, k))
+    return pairs
+
+
+def _round_syncable_pairs():
+    """Cached syncable pairs for the active round, or None outside a round."""
+    global _round_pairs
+    with _round_lock:
+        if _round_depth == 0:
+            return None
+        if _round_pairs is not None:
+            return _round_pairs
+    pairs = _scan_syncable_keys()
+    with _round_lock:
+        if _round_depth == 0:
+            return None
+        if _round_pairs is None:
+            _round_pairs = pairs
+        return _round_pairs
+
+
 class BackendAdapter:
     """Base class for backend adapters (AI gateways, agent platforms, etc.)."""
 
     name = "base"
     display_name = "Base"
+    supports_provider_import = False
 
     @property
     def supports_byok(self) -> bool:
@@ -493,11 +641,20 @@ class BackendAdapter:
     def is_installed(self) -> bool:
         """Whether the backend tool is installed on this machine.
 
-        Results are cached per-reconcile cycle (similar to health cache)
-        to avoid repeated subprocess calls when checking many vendor/key pairs.
+        Two caches in play:
+        - ``_is_installed_cache`` per reconcile cycle (exact, cleared at start).
+        - a short module-level TTL cache (``_INSTALL_TTL_SECONDS``) so back-to-back
+          pushes (single-key sync, health-check push) do not spawn `--version`
+          probes for all 19 adapters again.
         """
         if hasattr(self, "_is_installed_cache"):
             return self._is_installed_cache
+        now = time.monotonic()
+        with _install_cache_lock:
+            hit = _install_cache.get(self.name)
+        if hit is not None and (now - hit[0]) < _INSTALL_TTL_SECONDS:
+            self._is_installed_cache = hit[1]
+            return hit[1]
         try:
             st = self.get_status() or {}
             if "installed" in st:
@@ -511,10 +668,17 @@ class BackendAdapter:
         except Exception:
             result = False
         self._is_installed_cache = result
+        with _install_cache_lock:
+            _install_cache[self.name] = (time.monotonic(), result)
         return result
 
     def _clear_installed_cache(self) -> None:
-        """Reset the cached installation status (called at reconcile start)."""
+        """Reset the per-reconcile install cache.
+
+        The shared TTL cache is intentionally kept: a user installing a tool is
+        picked up within ``_INSTALL_TTL_SECONDS``, while a burst of pushes no
+        longer re-probes every adapter.
+        """
         if hasattr(self, "_is_installed_cache"):
             delattr(self, "_is_installed_cache")
 
@@ -531,6 +695,8 @@ class BackendAdapter:
         config = get_backend_config(self.name)
         if config.get("disabled"):
             return False
+        if (config.get('gateway_sync') or {}).get('mode') == 'gateway':
+            return False
         if not key or not key.get("api_key") or key.get("enabled") is False:
             return False
         try:
@@ -543,7 +709,11 @@ class BackendAdapter:
             cache = getattr(self, "_health_cache_snap", None)
             if cache is None:
                 cache = get_health_cache_snapshot()
-            if not is_key_backend_syncable(str(vendor.get("id") or ""), key, cache=cache):
+            if not is_key_backend_syncable(
+                str(vendor.get("id") or ""), key, cache=cache,
+                max_age_hours=_health_max_age_hours(),
+                force=is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or "")),
+            ):
                 return False
         except Exception:
             pass
@@ -575,20 +745,29 @@ class BackendAdapter:
         # backend is syncable only when at least one enabled model has an
         # endpoint that this backend can express.  Keys without an inventory
         # remain compatible with the pre-detection flow and are checked later.
+        from core.endpoints import EXTENSION_BUCKETS
+        if vendor.get('endpoint_type') in EXTENSION_BUCKETS:
+            return False  # explicit non-chat contract, including keys with no inventory
         try:
             from core.data import get_enabled_models, list_model_ids
-            from core.endpoints import model_supports_backend
-            model_ids = get_enabled_models(key)
-            # Cap: finding one supported model is enough for should_sync
+            from core.endpoints import model_supports_backend, pinned_openai_endpoint
+            model_ids = (list_model_ids(key) if is_forced_key(str(vendor.get('id') or ''), str(key.get('id') or ''))
+                         else get_enabled_models(key))
+            if pinned_openai_endpoint(vendor) and not model_ids:
+                if list_model_ids(key) or isinstance(key.get('sync_models'), list):
+                    return False
+                model_ids = [key.get('default_model') or 'default']
             if model_ids and not any(
                 model_supports_backend(vendor, key, mid, self.name)
-                for mid in model_ids[:40]
+                for mid in model_ids
             ):
                 return False
         except Exception:
             # Capability filtering must not make legacy data disappear if a
             # third-party adapter supplies an unusual key shape.
-            pass
+            from core.endpoints import pinned_openai_endpoint
+            if pinned_openai_endpoint(vendor):
+                return False
         return True
 
     def model_endpoints(self, vendor: dict, key: dict, model_id: str) -> list[str]:
@@ -606,36 +785,37 @@ class BackendAdapter:
         from core.endpoints import filter_models_for_backend
         return filter_models_for_backend(vendor, key, model_ids, self.name)
 
+    def models_for_sync(self, vendor: dict, key: dict) -> list[str]:
+        """Model ids to write into this backend for one key.
+
+        Normal sync writes the enabled inventory that this backend can express.
+        An explicit per-key/vendor push (``force``) writes **every fetched
+        model**, including ones a health check put in ``disabled_models``: the
+        user asked to push what was scanned, not what passed a probe.
+        """
+        from core.data import get_enabled_models, list_model_ids
+        if is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or "")):
+            return self.filter_model_ids(vendor, key, list_model_ids(key))
+        return self.filter_model_ids(vendor, key, get_enabled_models(key))
+
     @staticmethod
     def iter_syncable_keys():
         """Yield (vendor, key) pairs that may stay in any backend engine config.
 
         Prefer this over raw enabled+api_key loops so quota/auth failures are
         stripped on reconcile even when health_auto_disable left enabled=True.
-        """
-        from core.data import get_vendors
-        from core.health_checker import get_health_cache_snapshot, is_key_backend_syncable
 
-        cache = get_health_cache_snapshot()
-        for v in get_vendors():
-            vid = str(v.get("id") or "")
-            try:
-                from backends import _scope_vendor_ids, _scope_key_ids
-                vendor_scope = _scope_vendor_ids()
-                key_scope = _scope_key_ids()
-            except Exception:
-                vendor_scope = key_scope = None
-            if vendor_scope is not None and vid not in vendor_scope:
-                continue
-            for k in v.get("keys") or []:
-                kid = str(k.get("id") or "")
-                if key_scope is not None and f"{vid}:{kid}" not in key_scope:
-                    continue
-                if not k.get("api_key") or k.get("enabled") is False:
-                    continue
-                if not is_key_backend_syncable(vid, k, cache=cache):
-                    continue
-                yield v, k
+        During a reconcile round the pair list is computed once and shared by
+        every adapter (see :func:`begin_syncable_round`). Computing it is the
+        expensive part -- each key needs a health + model-usability verdict --
+        and ``pick_syncable_key`` rebuilds it per vendor, which made a full
+        reconcile quadratic in the number of vendors.
+        """
+        cached = _round_syncable_pairs()
+        if cached is not None:
+            yield from cached
+            return
+        yield from _scan_syncable_keys()
 
     def pick_syncable_key(
         self,
@@ -664,16 +844,45 @@ class BackendAdapter:
         exclude_key_id = str(exclude[1]) if exclude else ""
         candidates = []
 
-        for vendor_index, (v, k) in enumerate(self.iter_syncable_keys()):
-            vendor_id = str(v.get("id") or "")
+        if vendor is not None:
+            # Vendor-specific call: only that vendor's keys can match, and
+            # ``should_sync`` already applies the health/scope filter. Scanning
+            # the global syncable list here made every adapter quadratic in the
+            # number of vendors.
+            vendor_id = str(vendor.get("id") or "")
+            source = ((0, vendor, k) for k in (vendor.get("keys") or []))
+        else:
+            vendor_id = ""
+            source = (
+                (vendor_index, v, k)
+                for vendor_index, (v, k) in enumerate(self.iter_syncable_keys())
+            )
+
+        for vendor_index, v, k in source:
+            v_id = str(v.get("id") or "")
             key_id = str(k.get("id") or "")
-            if vendor is not None and vendor_id != str(vendor.get("id") or ""):
-                continue
-            if exclude and vendor_id == exclude_vendor_id and key_id == exclude_key_id:
+            if vendor is not None:
+                if v_id != vendor_id:
+                    continue
+                # The global scan already filters these; the per-vendor path
+                # starts from raw keys and relies on should_sync below for the
+                # health/scope verdict.
+                if not k.get("api_key") or k.get("enabled") is False:
+                    continue
+            if exclude and v_id == exclude_vendor_id and key_id == exclude_key_id:
                 continue
             if want_providers:
                 prov = str(v.get("provider") or "").lower()
                 provider_hit = prov in want_providers
+                if match_endpoint:
+                    from core.endpoints import pinned_openai_endpoint
+                    if pinned_openai_endpoint(v):
+                        # A vendor named 'anthropic' may expose an OpenAI proxy.
+                        # Protocol slots follow the explicit wire type, not its name.
+                        if not want_providers.isdisjoint({'openai', 'anthropic', 'claude', 'google', 'gemini'}):
+                            if 'openai' not in want_providers:
+                                continue
+                            provider_hit = True
                 if not provider_hit and match_endpoint:
                     from core.endpoints import effective_model_endpoints
                     endpoint_names = set()

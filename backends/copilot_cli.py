@@ -12,11 +12,21 @@ class CopilotCliAdapter(BackendAdapter):
 
     @property
     def _settings_path(self) -> Path:
-        return Path.home() / ".copilot" / "settings.json"
+        home = (os.environ.get("COPILOT_HOME") or "").strip()
+        return (Path(home).expanduser() if home else Path.home() / ".copilot") / "settings.json"
 
     @property
     def _config_path(self) -> Path:
-        return Path.home() / ".copilot" / "config.json"
+        home = (os.environ.get("COPILOT_HOME") or "").strip()
+        return (Path(home).expanduser() if home else Path.home() / ".copilot") / "config.json"
+
+    @property
+    def _providers_path(self) -> Path:
+        override = (os.environ.get("COPILOT_PROVIDERS_CONFIG") or "").strip()
+        if override:
+            return Path(override).expanduser()
+        home = (os.environ.get("COPILOT_HOME") or "").strip()
+        return (Path(home).expanduser() if home else Path.home() / ".copilot") / "providers.json"
 
     def _load_settings(self) -> dict:
         if self._settings_path.exists():
@@ -64,6 +74,9 @@ class CopilotCliAdapter(BackendAdapter):
             json.dump(settings, f, indent=2)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         best = self.pick_syncable_key()
         if best:
             self.on_key_added(best[0], best[1])
@@ -153,5 +166,6 @@ class CopilotCliAdapter(BackendAdapter):
     def config_files(self) -> list[dict]:
         return [
             {"path": str(self._settings_path), "label": "Settings", "type": "jsonc"},
+            {"path": str(self._providers_path), "label": "BYOK Providers", "type": "json"},
             {"path": str(self._config_path), "label": "App State", "type": "json"},
         ]

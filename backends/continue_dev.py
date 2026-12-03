@@ -79,6 +79,9 @@ class ContinueAdapter(BackendAdapter):
         self._save_config(config)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         config = self._load_config()
         from core.data import get_vendors
         existing = config.get("models", [])

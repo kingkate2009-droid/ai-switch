@@ -2,91 +2,87 @@
 
 from __future__ import annotations
 
-# USD per 1M tokens: (input, output). Rough public list prices; used only as fallback.
-_PRICING = {
-    # xAI Grok
-    "grok-4.5": (3.0, 15.0),
-    "grok-4.3": (3.0, 15.0),
-    "grok-4.3-fast": (0.2, 0.5),
-    "grok-4.20": (3.0, 15.0),
-    "grok-4": (3.0, 15.0),
-    "grok-3": (3.0, 15.0),
-    "grok-2": (2.0, 10.0),
-    "grok-build": (0.2, 0.5),
-    "grok-chat": (0.2, 0.5),
-    # Xiaomi MiMo
-    "mimo-v2.5-pro": (0.5, 1.5),
-    "mimo-v2.5": (0.2, 0.6),
-    "mimo-v2-pro": (0.5, 1.5),
-    "mimo-v2": (0.2, 0.6),
-    # GLM / Zhipu
-    "glm-5": (1.0, 3.0),
-    "glm-4.6": (0.5, 2.0),
-    "glm-4.5": (0.5, 2.0),
-    "glm-4": (0.5, 2.0),
-    # DeepSeek
-    "deepseek-v4": (0.3, 0.6),
-    "deepseek-v3": (0.27, 1.1),
-    "deepseek-chat": (0.27, 1.1),
-    "deepseek-r1": (0.55, 2.19),
-    # OpenAI
-    "gpt-5": (2.5, 10.0),
-    "gpt-4o-mini": (0.15, 0.6),
-    "gpt-4o": (2.5, 10.0),
-    "gpt-4.1": (2.0, 8.0),
-    "gpt-4": (10.0, 30.0),
-    "o1": (15.0, 60.0),
-    "o3": (10.0, 40.0),
-    # Anthropic
-    "claude-opus": (15.0, 75.0),
-    "claude-sonnet": (3.0, 15.0),
-    "claude-haiku": (0.8, 4.0),
-    "claude-3.5": (3.0, 15.0),
-    "claude-3": (3.0, 15.0),
-    # Google
-    "gemini-2.5": (1.25, 10.0),
-    "gemini-2.0": (0.1, 0.4),
-    "gemini-1.5": (0.35, 1.05),
-    # Others
-    "qwen": (0.4, 1.2),
-    "doubao": (0.5, 1.5),
-    "agnes": (0.2, 0.6),
-}
+from decimal import Decimal
+from functools import lru_cache
+import json
+import math
+from pathlib import Path
 
 _DEFAULT = (1.0, 3.0)  # generic fallback when model unknown
 
 
+@lru_cache(maxsize=1)
+def _catalog() -> tuple[dict, dict]:
+    snapshot = json.loads(Path(__file__).with_name("pricing_catalog.json").read_text(encoding="utf-8"))
+    fx = snapshot["fx"]
+    rates, sources = {}, {}
+    for group in snapshot["providers"]:
+        currency = group["currency"]
+        divisor = Decimal(str(fx["cny_per_usd"])) if currency == "CNY" else Decimal(1)
+        for model, (inp, out, *tier) in group["models"].items():
+            key = model.lower()
+            if key in rates:
+                raise ValueError(f"duplicate builtin price: {model}")
+            rates[key] = {field: float(round(Decimal(str(value)) / divisor, 8))
+                          for field, value in (("input", inp), ("output", out))}
+            sources[key] = {
+                "model": model, "provider": group["name"], "url": group["url"],
+                "verified_on": group.get("verified_on", snapshot["verified_on"]), "region": group["region"],
+                "tier": tier[0] if tier else group["tier"], "currency": currency,
+                "input": inp, "output": out,
+            }
+            if currency == "CNY":
+                sources[key]["fx"] = fx
+    return rates, sources
+
+
 def get_builtin_pricing() -> dict:
-    """Return builtin table as {model: {input, output}} USD / 1M tokens."""
-    return {k: {"input": float(v[0]), "output": float(v[1])} for k, v in _PRICING.items()}
+    """Return the verified snapshot as USD per million tokens."""
+    return {model: rates.copy() for model, rates in _catalog()[0].items()}
+
+
+def get_pricing_sources() -> dict:
+    return _catalog()[1]
+
+
+def normalize_user_pricing(raw: dict, *, strict: bool = True) -> dict:
+    """Normalize the supported JSON formats for either settings write route."""
+    if not isinstance(raw, dict):
+        raise ValueError("pricing must be an object")
+    cleaned = {}
+    for model, value in raw.items():
+        if not isinstance(model, str):
+            if strict:
+                raise ValueError("model names must be strings")
+            continue
+        key = model.strip().lower()
+        try:
+            if not key or key in cleaned:
+                raise ValueError
+            if isinstance(value, dict):
+                inp = value.get("input", value.get("prompt", value.get("in")))
+                out = value.get("output", value.get("completion", value.get("out")))
+            elif isinstance(value, (tuple, list)) and len(value) == 2:
+                inp, out = value
+            else:
+                raise ValueError
+            if not all(isinstance(n, (int, float, str)) and not isinstance(n, bool) for n in (inp, out)):
+                raise ValueError
+            inp, out = float(inp), float(out)
+            if not all(math.isfinite(n) and n >= 0 for n in (inp, out)):
+                raise ValueError
+            cleaned[key] = {"input": inp, "output": out}
+        except (ValueError, TypeError, OverflowError):
+            if strict:
+                raise ValueError(f"invalid or duplicate price for model: {model[:100]}") from None
+    return cleaned
 
 
 def get_user_pricing() -> dict:
     """User overrides from settings.pricing: {model: {input, output}}."""
     try:
         from core.data import get_settings
-        raw = (get_settings() or {}).get("pricing") or {}
-        if not isinstance(raw, dict):
-            return {}
-        out = {}
-        for k, v in raw.items():
-            if not k:
-                continue
-            if isinstance(v, dict):
-                inp = v.get("input", v.get("prompt", v.get("in")))
-                outp = v.get("output", v.get("completion", v.get("out")))
-            elif isinstance(v, (list, tuple)) and len(v) >= 2:
-                inp, outp = v[0], v[1]
-            else:
-                continue
-            try:
-                out[str(k).strip().lower()] = {
-                    "input": float(inp),
-                    "output": float(outp),
-                }
-            except Exception:
-                continue
-        return out
+        return normalize_user_pricing(get_settings().get("pricing") or {}, strict=False)
     except Exception:
         return {}
 
@@ -105,39 +101,29 @@ def get_model_price(model: str) -> dict:
     number (input + 3*output)/4 (output-heavy weighting, closer to real cost).
     ``known`` is False when the model fell back to the generic default.
     """
-    inp, out = _lookup_rates(model)
-    known = True
-    try:
-        mid = (model or "").strip().lower()
-        if "/" in mid:
-            mid = mid.rsplit("/", 1)[-1]
-        if mid not in _rates_table():
-            known = any(mid.startswith(k) or k in mid for k in _rates_table())
-    except Exception:
-        known = True
+    rates = _lookup_rates(model)
+    inp, out = rates or _DEFAULT
     return {
         "input": round(float(inp), 6),
         "output": round(float(out), 6),
         "blended": round((float(inp) + 3.0 * float(out)) / 4.0, 6),
-        "known": bool(known),
+        "known": rates is not None,
     }
 
 
 _RATES_CACHE = None  # type: Optional[dict]
-_RATES_MODEL_CACHE = {}  # type: dict
 _RATES_CACHE_TS = 0.0
 
 
 def clear_pricing_cache() -> None:
-    global _RATES_CACHE, _RATES_MODEL_CACHE, _RATES_CACHE_TS
+    global _RATES_CACHE, _RATES_CACHE_TS
     _RATES_CACHE = None
-    _RATES_MODEL_CACHE = {}
     _RATES_CACHE_TS = 0.0
 
 
 def _rates_table(force: bool = False):
     """Cached (input, output) USD/1M rates. Avoid re-reading data.json per record."""
-    global _RATES_CACHE, _RATES_MODEL_CACHE, _RATES_CACHE_TS
+    global _RATES_CACHE, _RATES_CACHE_TS
     import time
     now = time.time()
     # TTL cache: settings rarely change; do not load multi-MB data.json every estimate
@@ -147,7 +133,6 @@ def _rates_table(force: bool = False):
     for k, v in get_pricing_table().items():
         table[str(k).strip().lower()] = (float(v["input"]), float(v["output"]))
     _RATES_CACHE = table
-    _RATES_MODEL_CACHE = {}
     _RATES_CACHE_TS = now
     return table
 
@@ -155,33 +140,18 @@ def _rates_table(force: bool = False):
 def _lookup_rates(model: str):
     mid = (model or "").strip().lower()
     if not mid:
-        return _DEFAULT
-    # strip provider prefix
-    if "/" in mid:
-        mid = mid.rsplit("/", 1)[-1]
-
-    cached = _RATES_MODEL_CACHE.get(mid)
-    if cached is not None:
-        return cached
-
+        return None
     table = _rates_table()
-    if mid in table:
-        _RATES_MODEL_CACHE[mid] = table[mid]
-        return table[mid]
-    # longest prefix match
+    bare = mid.rsplit("/", 1)[-1]
+    exact = table.get(mid) or table.get(bare)
+    if exact is not None:
+        return exact
     best = ""
-    rates = _DEFAULT
-    for key, val in table.items():
-        if mid.startswith(key) and len(key) > len(best):
-            best = key
-            rates = val
-    if not best:
-        for key, val in table.items():
-            if key in mid and len(key) > len(best):
-                best = key
-                rates = val
-    _RATES_MODEL_CACHE[mid] = rates
-    return rates
+    matched = None
+    for key, rates in table.items():
+        if bare.startswith(key) and len(key) > len(best):
+            best, matched = key, rates
+    return matched
 
 
 def estimate_cost(
@@ -199,7 +169,7 @@ def estimate_cost(
             return 0.0
         # unknown split → treat as all input-ish
         pin, pout = total, 0
-    inp_rate, out_rate = _lookup_rates(model)
+    inp_rate, out_rate = _lookup_rates(model) or _DEFAULT
     cost = (pin / 1_000_000.0) * inp_rate + (pout / 1_000_000.0) * out_rate
     return round(cost, 6)
 
@@ -231,12 +201,20 @@ def fill_missing_costs(records: list) -> int:
     for r in records:
         if not isinstance(r, dict):
             continue
+        # Codex estimates are intentionally partial. The generic fallback uses
+        # all input tokens and would price an all-cache record at standard rates.
+        if r.get("_cost_reported") or r.get("source") == "codex_cli":
+            continue
         try:
             if float(r.get("cost") or 0) > 0:
                 continue
         except (TypeError, ValueError):
             pass
         r["cost"] = resolve_record_cost(r)
-        r["_cost_estimated"] = True
+        r["_cost_estimated"] = bool(
+            int(r.get("prompt_tokens") or 0)
+            or int(r.get("completion_tokens") or 0)
+            or int(r.get("total_tokens") or 0)
+        )
         n += 1
     return n

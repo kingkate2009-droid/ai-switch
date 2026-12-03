@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title data-i18n="app.title">{{ t('app.title') }}</title>
-<link rel="stylesheet" href="/static/style.css?v=2026-11-calm3">
+  <link rel="stylesheet" href="/static/style.css?v=20261202-checkin-layout1">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
@@ -68,6 +68,11 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="20" cy="18" r="2"/></svg>
           <span data-i18n="nav.models">{{ t('nav.models') }}</span>
         </a>
+        <a href="#prompts" class="nav-item" data-view="prompts" onclick="switchView('prompts');return false"><svg width="18" height="18"><use href="#ico-box"/></svg><span data-i18n="prompts.title">{{ t('prompts.title') }}</span></a>
+        <a href="#chat" class="nav-item" data-view="chat" onclick="switchView('chat');return false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11a8 8 0 0 1-8 8H7l-5 3 2-6a8 8 0 1 1 17-5Z"/></svg>
+          <span data-i18n="chat.title">{{ t('chat.title') }}</span>
+        </a>
         <a href="#" class="nav-item" data-view="quality" onclick="switchView('quality');return false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19V5M4 19h16"/><path d="m7 15 3-4 3 2 5-7"/><circle cx="18" cy="6" r="2"/></svg>
           <span data-i18n="nav.quality">{{ t('nav.quality') }}</span>
@@ -82,6 +87,10 @@
         <a href="#" class="nav-item" data-view="health" onclick="switchView('health');return false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           <span data-i18n="nav.health">{{ t('nav.health') }}</span>
+        </a>
+        <a href="#" class="nav-item" data-view="monitoring" onclick="switchView('monitoring');return false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2M3 12h2m14 0h2"/></svg>
+          <span data-i18n="monitor.title">{{ t('monitor.title') }}</span>
         </a>
         <a href="#" class="nav-item" data-view="stats" onclick="switchView('stats');return false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
@@ -131,6 +140,74 @@
   </aside>
 
   <main>
+    <section class="view" id="view-prompts">
+      <header class="prompt-heading"><div><h1 data-i18n="prompts.title">{{ t('prompts.title') }}</h1><p data-i18n="prompts.intro">{{ t('prompts.intro') }}</p></div><button class="btn btn-primary" onclick="promptNew()">＋ <span data-i18n="prompts.new">{{ t('prompts.new') }}</span></button></header>
+      <div class="prompt-layout">
+        <section class="prompt-panel" id="promptLibraryPanel"><h2 data-i18n="prompts.library">{{ t('prompts.library') }}</h2>
+          <label for="promptSearch" data-i18n="prompts.search">{{ t('prompts.search') }}</label><input type="search" id="promptSearch" oninput="promptLibrary()">
+          <select id="promptFilter" aria-label="Filter" onchange="promptLibrary()"><option value="" data-i18n="prompts.all">{{ t('prompts.all') }}</option><option value="community" data-i18n="prompts.community">{{ t('prompts.community') }}</option><option value="github">GitHub</option><option value="skill">Skill</option><option value="quality" data-i18n="prompts.quality">{{ t('prompts.quality') }}</option><option value="custom" data-i18n="prompts.custom">{{ t('prompts.custom') }}</option></select>
+          <div id="promptList"></div>
+        </section>
+        <div class="prompt-panel" id="promptEditorPanel" hidden><button class="btn" onclick="promptShowLibrary()" data-i18n="prompts.back">{{ t('prompts.back') }}</button><h2 data-i18n="prompts.editor">{{ t('prompts.editor') }}</h2><p id="promptSource"></p>
+          <div class="prompt-fields"><div><label for="promptName" data-i18n="prompts.name">{{ t('prompts.name') }}</label><input id="promptName" maxlength="100"></div><div><label for="promptKind" data-i18n="prompts.kind">{{ t('prompts.kind') }}</label><select id="promptKind"><option value="prompt">Prompt</option><option value="skill">Skill</option></select></div></div>
+          <label for="promptBody" data-i18n="prompts.body">{{ t('prompts.body') }}</label><textarea id="promptBody" rows="10" maxlength="32000"></textarea>
+          <div class="prompt-actions"><button class="btn btn-primary" id="promptSave" onclick="promptSaveItem()"></button><button class="btn" onclick="copyText($('promptBody').value)" data-i18n="chat.copy">{{ t('chat.copy') }}</button><button class="btn btn-danger" id="promptRemove" onclick="promptDelete()" data-i18n="chat.delete">{{ t('chat.delete') }}</button></div>
+          <div class="prompt-engine"><label for="promptEngine" data-i18n="prompts.engine">{{ t('prompts.engine') }}</label><div class="prompt-actions"><select id="promptEngine"><option value="claude-code">Claude Code</option><option value="codex-cli">Codex CLI</option></select><button class="btn" id="promptApply" onclick="promptInstall()" data-i18n="prompts.install">{{ t('prompts.install') }}</button></div></div>
+        </div>
+        <output id="promptStatus" aria-live="polite"></output>
+      </div>
+    </section>
+    <div class="view" id="view-chat">
+      <div class="chat-layout">
+        <aside class="chat-history">
+          <button class="btn" onclick="chatNew()" data-i18n="chat.new">{{ t('chat.new') }}</button>
+          <button class="btn" onclick="chatExport()" data-i18n="chat.exportHistory">{{ t('chat.exportHistory') }}</button>
+          <button class="btn" id="chatRecoverVideos" onclick="chatRecoverVideos()" data-i18n="chat.recoverVideos">{{ t('chat.recoverVideos') }}</button>
+          <div id="chatVideoRecovery" hidden>
+            <p data-i18n="chat.recoveryHint">{{ t('chat.recoveryHint') }}</p>
+            <select id="chatVideoRecoveryChoice" aria-label="{{ t('chat.recoverVideos') }}"></select>
+            <button class="btn" id="chatVideoRecoveryAdd" onclick="chatAddRecoveredVideo()" data-i18n="chat.recoveryAdd">{{ t('chat.recoveryAdd') }}</button>
+            <small id="chatVideoRecoveryStatus" role="status"></small>
+          </div>
+          <label class="btn"><span data-i18n="chat.importHistory">{{ t('chat.importHistory') }}</span><input type="file" accept=".json" hidden onchange="chatImport(this)"></label>
+          <small id="chatStorageWarning" role="alert"></small>
+          <div id="chatSessions" class="chat-sessions"></div>
+          <small data-i18n="chat.local">{{ t('chat.local') }}</small>
+        </aside>
+        <section class="chat-workspace">
+          <header class="chat-toolbar">
+            <div class="chat-selectors">
+              <label><span data-i18n="chat.mode">{{ t('chat.mode') }}</span><select id="chatMode" onchange="chatChangeMode()">{% for mode in ['text','multimodal','image','video','listen','watch','transcribe','speak'] %}<option value="{{ mode }}" data-i18n="chat.{{ mode }}Mode">{{ t('chat.' ~ mode ~ 'Mode') }}</option>{% endfor %}</select></label>
+              <label><span data-i18n="chat.protocolFilter">{{ t('chat.protocolFilter') }}</span><select id="chatProtocolFilter" onchange="chatChangeFilter()"></select></label>
+              <div class="chat-key-picker"><label for="chatKeySearch" data-i18n="chat.key">{{ t('chat.key') }}</label><input id="chatKeySearch" type="text" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="chatKeyOptions" data-i18n-placeholder="chat.searchKey" placeholder="{{ t('chat.searchKey') }}" onfocus="chatOpenKeys()" oninput="chatFilterKeys()" onkeydown="chatKeyDown(event)" onblur="setTimeout(chatCloseKeys,150)"><select id="chatKey" hidden aria-hidden="true" tabindex="-1"></select><div id="chatKeyOptions" class="chat-key-options" role="listbox" hidden></div><small id="chatKeyMatches" role="status"></small></div>
+              <div class="chat-model-picker"><label for="chatModelSearch" data-i18n="chat.model">{{ t('chat.model') }}</label><input id="chatModelSearch" type="text" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="chatModelOptions" data-i18n-placeholder="chat.searchModel" placeholder="{{ t('chat.searchModel') }}" onfocus="chatOpenModels()" onclick="if($('chatModelOptions').hidden)chatOpenModels()" oninput="chatFilterModels()" onkeydown="chatModelDown(event)" onblur="setTimeout(chatCloseModels,150)"><select id="chatModel" hidden aria-hidden="true" tabindex="-1"></select><div id="chatModelOptions" class="chat-key-options" role="listbox" hidden></div></div>
+              <label><span data-i18n="chat.protocol">{{ t('chat.protocol') }}</span><select id="chatEndpoint" onchange="chatSaveSelection()"></select></label>
+            </div>
+            <button class="btn btn-sm" id="chatRefresh" onclick="loadChat()" data-i18n="chat.refresh">{{ t('chat.refresh') }}</button>
+          </header>
+          <div id="chatMessages" class="chat-messages" aria-live="polite"></div>
+          <div class="chat-bottom">
+            <div id="chatModeHint" class="chat-status"></div>
+            <div id="chatMediaOptions" class="chat-media-options" hidden>
+              <label><span data-i18n="chat.size">{{ t('chat.size') }}</span><select id="chatSize"></select></label>
+              <label id="chatDurationLabel"><span data-i18n="chat.duration">{{ t('chat.duration') }}</span><select id="chatDuration"><option value="" data-i18n="chat.defaultOption">{{ t('chat.defaultOption') }}</option><option value="4">4s</option><option value="8">8s</option><option value="12">12s</option></select></label>
+            </div>
+            <div id="chatAttachments" class="chat-attachments"></div>
+            <div id="chatTemplateTools"><label for="chatTemplate" data-i18n="prompts.library">{{ t('prompts.library') }}</label> <select id="chatTemplate" onchange="chatChooseTemplate()"></select> <button type="button" class="btn btn-sm" id="chatSkillOff" hidden onclick="chatDisableSkill()"></button></div>
+            <div id="chatStatus" class="chat-status" role="status"></div>
+            <form class="chat-composer" onsubmit="window.chatSend(event)" ondragover="event.preventDefault()" ondrop="chatDrop(event)" onpaste="chatPaste(event)">
+              <textarea id="chatInput" rows="2" maxlength="30000" data-i18n-placeholder="chat.placeholder" placeholder="{{ t('chat.placeholder') }}" aria-label="{{ t('chat.placeholder') }}" onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();window.chatSend(event)}"></textarea>
+              <div class="chat-compose-actions">
+                <label id="chatUploadLabel" class="btn" hidden><span data-i18n="chat.attach">{{ t('chat.attach') }}</span><input id="chatUpload" type="file" accept="image/png,image/jpeg,image/webp,.pdf,.docx,.xlsx,.txt,.md,.markdown,.csv,.tsv,.json,.jsonl,.log,.xml,.yaml,.yml,.toml,.ini,.cfg,.conf,.py,.js,.jsx,.ts,.tsx,.html,.css,.scss,.java,.c,.h,.cpp,.hpp,.cs,.go,.rs,.php,.rb,.sh,.sql,.vue,.svelte" multiple onchange="chatAttach(this)" hidden></label>
+                <span data-i18n="chat.enter">{{ t('chat.enter') }}</span>
+                <button type="button" class="btn" id="chatStop" onclick="window.chatStop()" hidden data-i18n="chat.stop">{{ t('chat.stop') }}</button>
+                <button type="submit" class="btn btn-primary" id="chatSend" data-i18n="chat.send">{{ t('chat.send') }}</button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </div>
+    </div>
     <!-- ═══ Dashboard ═══ -->
     <div class="view" id="view-dashboard">
       <div class="page-head">
@@ -341,6 +418,7 @@
             <div class="health-progress-text" id="healthProgressText"></div>
           </div>
           <div id="vendorList" class="vendor-list"></div>
+          <div id="vendorPager" class="table-pager" hidden></div>
         </div>
         <div class="vendor-detail-panel">
           <div id="keyDetail">
@@ -716,6 +794,15 @@
       </div>
       <div class="page-body">
         <div class="quality-inspection-toolbar">
+          <select id="qualityProfile" onchange="renderQualityInspection()" aria-label="{{ t('quality.profile') }}">
+            <option value="quick" data-i18n="quality.quick">{{ t('quality.quick') }}</option>
+            <option value="standard" data-i18n="quality.standard">{{ t('quality.standard') }}</option>
+            <option value="community" data-i18n="quality.community">{{ t('quality.community') }}</option>
+          </select>
+          <select id="qualityRepeats" onchange="renderQualityInspection()" aria-label="{{ t('quality.repeats') }}">
+            <option value="1" data-i18n="quality.once">{{ t('quality.once') }}</option>
+            <option value="2" data-i18n="quality.twice">{{ t('quality.twice') }}</option>
+          </select>
           <input id="qualityInspectionSearch" class="page-search" type="search" oninput="renderQualityInspection()" data-i18n-placeholder="quality.searchPh" placeholder="{{ t('quality.searchPh') }}">
           <select id="qualityInspectionStatus" onchange="renderQualityInspection()">
             <option value="all" data-i18n="quality.filterAll">{{ t('quality.filterAll') }}</option>
@@ -731,6 +818,7 @@
           </select>
         </div>
         <div class="quality-inspection-summary" id="qualityInspectionSummary"></div>
+        <p class="form-hint" data-i18n="quality.scopeNote">{{ t('quality.scopeNote') }}</p>
         <div class="dash-section">
           <div class="table-wrap">
             <table class="quality-inspection-table models-catalog-table">
@@ -781,6 +869,7 @@
           <div class="todo-empty" data-i18n="common.loading">{{ t('common.loading') }}</div>
         </div>
       </div>
+      <section class="dash-section" id="smartGateway"></section>
       </div>
     </div>
 
@@ -805,6 +894,7 @@
               <label class="checkbox-label"><input type="checkbox" id="dsEpVideo"> Video <code>/v1/videos*</code></label>
               <label class="checkbox-label"><input type="checkbox" id="dsEpAudio"> Audio <code>/v1/audio/*</code></label>
               <label class="checkbox-label"><input type="checkbox" id="dsEpTranslation"> Translation <code>/v1/audio/translations</code></label>
+              {% for id, path in [('embedding','embeddings'), ('search','search'), ('transcription','listen')] %}<label class="checkbox-label"><input type="checkbox" id="dsExt-{{ id }}"> {{ id }} <code>/v1/{{ path }}</code></label>{% endfor %}
             </div>
           </div>
           <label class="checkbox-label" style="margin:8px 0">
@@ -855,6 +945,7 @@
             <svg width="14" height="14"><use href="#ico-check"/></svg>
             <span data-i18n="checkin.checkinAll">{{ t('checkin.checkinAll') }}</span>
           </button>
+          <button class="btn btn-primary" onclick="browserCheckinAll()" id="browserCheckinAllBtn" data-i18n="checkin.browserAll">{{ t('checkin.browserAll') }}</button>
         </div>
       </div>
       <div class="page-body">
@@ -869,6 +960,11 @@
               <option value="token" data-i18n="checkin.filterSupportToken">{{ t('checkin.filterSupportToken') }}</option>
               <option value="url" data-i18n="checkin.filterSupportUrl">{{ t('checkin.filterSupportUrl') }}</option>
               <option value="no" data-i18n="checkin.filterSupportNo">{{ t('checkin.filterSupportNo') }}</option>
+            </select>
+            <select id="browserCheckinFilter" aria-label="{{ t('checkin.browserFilterAll') }}" data-i18n-aria-label="checkin.browserFilterAll" onchange="renderCheckinTable()">
+              <option value="all" data-i18n="checkin.browserFilterAll">{{ t('checkin.browserFilterAll') }}</option>
+              <option value="yes" data-i18n="checkin.browserFilterYes">{{ t('checkin.browserFilterYes') }}</option>
+              <option value="no" data-i18n="checkin.browserFilterNo">{{ t('checkin.browserFilterNo') }}</option>
             </select>
             <select id="checkinTypeFilter" onchange="renderCheckinTable()">
               <option value="" data-i18n="checkin.filterAllTypes">{{ t('checkin.filterAllTypes') }}</option>
@@ -897,7 +993,7 @@
             <span class="batch-count" id="checkinSummary">—</span>
           </div>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap checkin-table-wrap">
           <table id="checkinTable">
             <thead>
               <tr>
@@ -1052,6 +1148,55 @@
         </div>
         <div id="hmHistoryDetail" class="hm-history-detail" style="display:none"></div>
       </div>
+      </div>
+    </div>
+
+    <div class="view" id="view-monitoring">
+      <div class="page-head">
+        <div class="page-head-main">
+          <h2 data-i18n="monitor.title">{{ t('monitor.title') }}</h2>
+          <p class="page-desc" data-i18n="monitor.description">{{ t('monitor.description') }}</p>
+        </div>
+        <div class="page-actions">
+          <button class="btn" onclick="loadMonitoringCenter()"><svg width="14" height="14"><use href="#ico-refresh"/></svg><span data-i18n="gatewayPanel.refresh">{{ t('gatewayPanel.refresh') }}</span></button>
+        </div>
+      </div>
+      <div class="page-body">
+        <div class="quality-inspection-toolbar monitor-toolbar">
+          <select id="monitorStatusFilter" onchange="loadMonitoringCenter()" aria-label="{{ t('monitor.status') }}">
+            <option value="" data-i18n="monitor.allStatuses">{{ t('monitor.allStatuses') }}</option>
+            <option value="running" data-i18n="monitor.running">{{ t('monitor.running') }}</option>
+            <option value="open" data-i18n="monitor.open">{{ t('monitor.open') }}</option>
+            <option value="queued" data-i18n="monitor.queued">{{ t('monitor.queued') }}</option>
+            <option value="waiting" data-i18n="monitor.waiting">{{ t('monitor.waiting') }}</option>
+            <option value="ending" data-i18n="monitor.ending">{{ t('monitor.ending') }}</option>
+            <option value="interrupted" data-i18n="monitor.interrupted">{{ t('monitor.interrupted') }}</option>
+            <option value="completed" data-i18n="monitor.completed">{{ t('monitor.completed') }}</option>
+            <option value="failed" data-i18n="monitor.failed">{{ t('monitor.failed') }}</option>
+            <option value="cancelled" data-i18n="monitor.cancelled">{{ t('monitor.cancelled') }}</option>
+          </select>
+          <input id="monitorSearch" type="search" placeholder="{{ t('monitor.search') }}" aria-label="{{ t('monitor.search') }}" onkeydown="if(event.key==='Enter')loadMonitoringCenter()">
+          <button class="btn" onclick="loadMonitoringCenter()" data-i18n="monitor.searchButton">{{ t('monitor.searchButton') }}</button>
+        </div>
+        <section class="monitor-sessions-section">
+          <div class="monitor-map-head">
+            <div><h3 data-i18n="monitor.mapTitle">{{ t('monitor.mapTitle') }}</h3><span id="monitorSessionCount" class="form-hint" aria-live="polite"></span></div>
+            <div class="quality-inspection-toolbar monitor-map-filters">
+              <select id="monitorVendorFilter" onchange="renderMonitorSessions()" aria-label="{{ t('monitor.allVendors') }}"></select>
+              <select id="monitorKeyFilter" onchange="renderMonitorSessions()" aria-label="{{ t('monitor.allKeys') }}"></select>
+            </div>
+          </div>
+          <div id="monitorSessions" class="monitor-map-frame"></div>
+        </section>
+        <section class="monitor-sessions-section monitor-engine-section">
+          <div class="monitor-map-head">
+            <div><h3 data-i18n="monitor.enginesTitle">{{ t('monitor.enginesTitle') }}</h3><span id="monitorEngineCount" class="form-hint" aria-live="polite"></span></div>
+          </div>
+          <div id="monitorEngines" class="monitor-engine-grid" aria-live="polite"><div class="empty-state" data-i18n="monitor.loading">{{ t('monitor.loading') }}</div></div>
+        </section>
+        <h3 class="monitor-jobs-title" data-i18n="monitor.jobsTitle">{{ t('monitor.jobsTitle') }}</h3>
+        <div id="monitorSummary" class="quality-inspection-summary" aria-live="polite"></div>
+        <div id="monitorList" class="monitor-list" aria-live="polite"><div class="empty-state" data-i18n="monitor.loading">{{ t('monitor.loading') }}</div></div>
       </div>
     </div>
 
@@ -1279,11 +1424,41 @@
         <div class="settings-card">
           <h3 data-i18n="settings.pricingTitle">{{ t('settings.pricingTitle') }}</h3>
           <p class="form-hint" data-i18n="settings.pricingHint">{{ t('settings.pricingHint') }}</p>
-          <div class="form-group">
-            <label data-i18n="settings.pricingJson">{{ t('settings.pricingJson') }}</label>
-            <textarea id="setPricingJson" rows="8" class="pricing-json" placeholder='{"gpt-4o":{"input":2.5,"output":10}}' oninput="onSettingsDirty()"></textarea>
+          <div class="model-pricing-form">
+            <div class="form-group"><label for="pricingModelName" data-i18n="settings.pricingModel">{{ t('settings.pricingModel') }}</label><input id="pricingModelName" type="text" placeholder="provider/model-name"></div>
+            <div class="form-group"><label for="pricingInputRate" data-i18n="settings.pricingInput">{{ t('settings.pricingInput') }}</label><input id="pricingInputRate" type="number" min="0" step="any" placeholder="USD / 1M tokens"></div>
+            <div class="form-group"><label for="pricingOutputRate" data-i18n="settings.pricingOutput">{{ t('settings.pricingOutput') }}</label><input id="pricingOutputRate" type="number" min="0" step="any" placeholder="USD / 1M tokens"></div>
           </div>
-          <button class="btn btn-sm" onclick="loadBuiltinPricingHint()" data-i18n="settings.pricingShowBuiltin">{{ t('settings.pricingShowBuiltin') }}</button>
+          <div class="action-row"><button class="btn btn-sm" onclick="upsertModelPricing()" data-i18n="settings.pricingAdd">{{ t('settings.pricingAdd') }}</button></div>
+          <div class="action-row">
+            <input id="pricingFilter" type="search" aria-label="{{ t('settings.pricingFilter') }}" placeholder="{{ t('settings.pricingFilter') }}" oninput="renderModelPricingRows()">
+            <label><input id="pricingOnlyCustom" type="checkbox" onchange="renderModelPricingRows()"> <span data-i18n="settings.pricingOnlyCustom">{{ t('settings.pricingOnlyCustom') }}</span></label>
+            <span id="pricingCount" class="form-hint" aria-live="polite"></span>
+          </div>
+          <p id="pricingStatus" class="form-hint" role="status"></p>
+          <div class="model-pricing-list" tabindex="0" aria-label="{{ t('settings.pricingTitle') }}">
+            <table class="model-pricing-table">
+              <thead><tr>
+                <th scope="col" data-i18n="settings.pricingModel">{{ t('settings.pricingModel') }}</th>
+                <th scope="col" data-i18n="settings.pricingInput">{{ t('settings.pricingInput') }}</th>
+                <th scope="col" data-i18n="settings.pricingOutput">{{ t('settings.pricingOutput') }}</th>
+                <th scope="col" data-i18n="settings.pricingSource">{{ t('settings.pricingSource') }}</th>
+                <th scope="col" data-i18n="action.delete">{{ t('action.delete') }}</th>
+              </tr></thead>
+              <tbody id="pricingModelRows"></tbody>
+            </table>
+          </div>
+          <details id="pricingJsonEditor">
+            <summary data-i18n="settings.pricingJson">{{ t('settings.pricingJson') }}</summary>
+            <div class="form-group">
+              <textarea id="setPricingJson" aria-label="{{ t('settings.pricingJson') }}" rows="8" class="pricing-json" placeholder='{"gpt-4o":{"input":2.5,"output":10}}' oninput="renderModelPricingRows();onSettingsDirty()"></textarea>
+            </div>
+            <div class="action-row">
+              <button type="button" class="btn btn-sm" onclick="loadBuiltinPricingHint()" data-i18n="settings.pricingShowBuiltin">{{ t('settings.pricingShowBuiltin') }}</button>
+              <label for="pricingImport" data-i18n="settings.pricingImport">{{ t('settings.pricingImport') }}</label>
+              <input id="pricingImport" type="file" accept=".json,application/json" onchange="importModelPricing(this)">
+            </div>
+          </details>
         </div>
         <div class="settings-card">
           <h3 data-i18n="settings.backupTitle">{{ t('settings.backupTitle') }}</h3>
@@ -1435,6 +1610,9 @@
           <option value="openai">OpenAI</option>
           <option value="openai_chat">OpenAI Chat</option>
           <option value="openai_responses">OpenAI Responses</option>
+          <option value="openai_embeddings">OpenAI Embeddings</option>
+          <option value="tavily_search">Tavily Search</option>
+          <option value="deepgram_listen">Deepgram Listen</option>
           <option value="anthropic">Anthropic</option>
           <option value="google">Google / Gemini</option>
           <option value="image">Image</option>
@@ -1462,6 +1640,10 @@
         <label for="vendorCheckinUrl" data-i18n="vendorModal.checkinUrl">{{ t('vendorModal.checkinUrl') }}</label>
         <input type="text" id="vendorCheckinUrl" class="input-url-wide" data-i18n-placeholder="vendorModal.checkinUrlPh" placeholder="{{ t('vendorModal.checkinUrlPh') }}">
         <p class="form-hint" data-i18n="vendorModal.checkinUrlHint">{{ t('vendorModal.checkinUrlHint') }}</p>
+        <label class="checkbox-label" style="margin-top:8px"><input type="checkbox" id="vendorBrowserCheckinEnabled" checked><span data-i18n="vendorModal.browserCheckinEnabled">{{ t('vendorModal.browserCheckinEnabled') }}</span></label>
+        <label for="vendorBrowserCheckinScript" style="display:block;margin-top:12px" data-i18n="vendorModal.browserScript">{{ t('vendorModal.browserScript') }}</label>
+        <textarea id="vendorBrowserCheckinScript" rows="8" maxlength="20000" spellcheck="false" placeholder="// Optional async JavaScript. Return {status: 'success'|'failed'|'unverified', code: '...'} when verified."></textarea>
+        <p class="form-hint" data-i18n="vendorModal.browserScriptHint">{{ t('vendorModal.browserScriptHint') }}</p>
       </div>
       <div class="form-group form-group-wide" style="border-top:1px solid var(--border);padding-top:14px;margin-top:4px">
         <label data-i18n="vendorModal.accountSection">{{ t('vendorModal.accountSection') }}</label>
@@ -1479,6 +1661,13 @@
         <div class="header-actions">
           <button type="button" class="btn btn-sm" onclick="addVendorHeaderRow()" data-i18n="vendorModal.headersAdd">{{ t('vendorModal.headersAdd') }}</button>
           <button type="button" class="btn btn-sm" onclick="importVendorHeadersJson()" data-i18n="vendorModal.headersImport">{{ t('vendorModal.headersImport') }}</button>
+          <button type="button" class="btn btn-sm" onclick="showVendorEngineHeaders()" data-i18n="headers.importEngine">{{ t('headers.importEngine') }}</button>
+        </div>
+        <div id="vendorEngineHeaders" style="display:none;margin-top:8px">
+          <select id="vendorEngineHeaderSelect" onchange="previewVendorEngineHeaders()" aria-label="Backend engine"></select>
+          <p id="vendorEngineHeaderPreview" class="form-hint" style="white-space:pre-wrap"></p>
+          <label class="checkbox-label"><input type="checkbox" id="vendorEngineHeaderOverwrite"><span data-i18n="headers.overwrite">{{ t('headers.overwrite') }}</span></label>
+          <button type="button" class="btn btn-sm" onclick="importVendorEngineHeaders()" data-i18n="headers.applyImport">{{ t('headers.applyImport') }}</button>
         </div>
       </div>
     </div>
@@ -1535,7 +1724,24 @@
         </select>
         <p class="form-hint" data-i18n="keyModal.roleHint">{{ t('keyModal.roleHint') }}</p>
       </div>
+      <div class="form-group">
+        <label class="checkbox-label">
+          <input type="checkbox" id="keySkipHealth">
+          <span data-i18n="keyModal.skipHealth">{{ t('keyModal.skipHealth') }}</span>
+        </label>
+        <p class="form-hint" data-i18n="keyModal.skipHealthHint">{{ t('keyModal.skipHealthHint') }}</p>
+      </div>
       <div class="form-group" id="keyCheckModelGroup">
+        <label class="checkbox-label">
+          <input type="checkbox" id="keyFetchModels" checked onchange="toggleManualModels()">
+          <span data-i18n="keyModal.fetchModels">{{ t('keyModal.fetchModels') }}</span>
+        </label>
+        <p class="form-hint" data-i18n="keyModal.fetchModelsHint">{{ t('keyModal.fetchModelsHint') }}</p>
+        <div id="keyManualModelsGroup" style="display:none">
+          <label for="keyManualModels" data-i18n="keyModal.manualModels">{{ t('keyModal.manualModels') }}</label>
+          <textarea id="keyManualModels" rows="5" placeholder="gpt-4o&#10;claude-sonnet-4"></textarea>
+          <p class="form-hint" data-i18n="keyModal.manualModelsHint">{{ t('keyModal.manualModelsHint') }}</p>
+        </div>
         <label for="keyCheckModel" data-i18n="keyModal.checkModel">{{ t('keyModal.checkModel') }}</label>
         <select id="keyCheckModel">
           <option value="" data-i18n="keyModal.checkModelAuto">{{ t('keyModal.checkModelAuto') }}</option>
@@ -1766,8 +1972,7 @@
 </div>
 <script>
 let CURRENT_LANG = '{{ lang }}';
-let ALL_LOCALES = {{ all_locales | tojson }};
-let LOCALE_STRINGS = Object.assign({}, (ALL_LOCALES && ALL_LOCALES['en']) || {}, (ALL_LOCALES && ALL_LOCALES[CURRENT_LANG]) || {});
+let LOCALE_STRINGS = {{ strings | tojson }};
 let selectedVendorId = null;
 let _knownProviders = [];
 let _allVendorsData = [];
@@ -1836,8 +2041,9 @@ var _qualityExpandedVendors = {};
 async function loadQualityInspection() {
   var body = $('qualityInspectionBody');
   if (body) body.innerHTML = '<tr><td colspan="4" class="todo-empty">' + esc(_('common.loading') || 'Loading...') + '</td></tr>';
-  var res = await api('/api/models/quality-catalog');
+  var res = await api('/api/models/quality-catalog?view=summary');
   if (res.error) { if (body) body.innerHTML = '<tr><td colspan="4" class="todo-empty">' + esc(res.error) + '</td></tr>'; return; }
+  _qualityBenchmark = res.benchmark || null;
   _qualityInspectionRows = res.rows || [];
   var vendorSelect = $('qualityInspectionVendor');
   if (vendorSelect) {
@@ -1848,29 +2054,48 @@ async function loadQualityInspection() {
     if (names[old]) vendorSelect.value = old;
   }
   renderQualityInspection();
-  // Lazily enrich visible vendors with ratio data (group ratio + model ratio)
-  var seen = {};
-  _qualityInspectionRows.forEach(function(row) {
-    if (seen[row.vendor_id] || _vendorRatiosCache[row.vendor_id]) return;
-    seen[row.vendor_id] = true;
-    loadVendorRatios(row.vendor_id, row.key_id);
-  });
 }
 
 var _vendorRatiosCache = {};
 var _vendorRatiosPending = {};
+var _vendorRatiosQueue = [];
+var _vendorRatiosActive = 0;
+
+function queueVisibleVendorRatios(rows) {
+  // Drop off-page queued work; leave connections available for evaluation controls.
+  _vendorRatiosQueue = rows.filter(function(row) {
+    return row.key_id && !_vendorRatiosPending[row.vendor_id] && !_vendorRatiosCache[row.vendor_id];
+  });
+  drainVendorRatios();
+}
+
+function drainVendorRatios() {
+  while (_vendorRatiosActive < 2 && _vendorRatiosQueue.length) {
+    var row = _vendorRatiosQueue.shift();
+    loadVendorRatios(row.vendor_id, row.key_id);
+  }
+}
 
 async function loadVendorRatios(vendorId, keyId) {
   if (!vendorId || !keyId || _vendorRatiosPending[vendorId] || _vendorRatiosCache[vendorId]) return;
   _vendorRatiosPending[vendorId] = true;
+  _vendorRatiosActive++;
+  var controller = new AbortController();
+  var timer = setTimeout(function() { controller.abort(); }, 10000);
   try {
-    var res = await api('/api/vendors/' + vendorId + '/keys/' + keyId + '/ratios');
+    var res = await api('/api/vendors/' + vendorId + '/keys/' + keyId + '/ratios', {signal: controller.signal});
+    _vendorRatiosCache[vendorId] = res.error ? {} : res;
     if (!res.error && res.group_ratio) {
       _vendorRatiosCache[vendorId] = res;
       renderQualityInspection();
     }
-  } catch (e) {}
-  _vendorRatiosPending[vendorId] = false;
+  } catch (e) { _vendorRatiosCache[vendorId] = {}; }
+  finally {
+    clearTimeout(timer);
+    _vendorRatiosPending[vendorId] = false;
+    _vendorRatiosActive--;
+    drainVendorRatios();
+  }
 }
 
 function _ratioBadge(vendorId, model) {
@@ -1887,6 +2112,75 @@ function _ratioBadge(vendorId, model) {
   return out.join(' ');
 }
 
+var _qualityBenchmark = null;
+function qualitySettings() {
+  var settings = {profile: ($('qualityProfile') || {}).value || 'quick', repeats: Number(($('qualityRepeats') || {}).value || 1)};
+  return settings;
+}
+function qualityComparable(record) {
+  var opts = qualitySettings();
+  var expected = _qualityBenchmark && _qualityBenchmark.profiles[opts.profile].suite_ids[String(opts.repeats)];
+  return !!(record && expected && record.suite_id === expected);
+}
+function qualityChecked(row) {
+  return qualityComparable(row.quality) && row.quality.status === 'completed';
+}
+function qualityReport(record, targetIndex) {
+  if (!record) return '';
+  var labels = ['instruction', 'reasoning', 'math', 'structured', 'grounding', 'code'];
+  var out = '<details class="quality-report"' + (record.results ? ' open' : '') + '><summary>' + esc(_('quality.report')) + ' · v' + esc(String(record.benchmark_version || '?')) + ' · ' + esc(record.profile || 'legacy') + '</summary>';
+  out += '<p>' + esc(_('quality.score')) + ': ' + (record.score == null ? '—' : Number(record.score) + '/100') + ' · ' + (record.correct || 0) + '/' + (record.total || 0) + '</p>';
+  out += '<p>' + esc(_('quality.reportNote')) + '</p>';
+  out += '<p>' + esc(record.checked_at || '') + ' · ' + esc(record.endpoint || '') + ' · ' + esc(record.suite_id || 'legacy') + '</p>';
+  if (record.job_id) out += '<p>Job ID: <code>' + esc(record.job_id) + '</code></p>';
+  if (record.dimensions) {
+    out += '<p>' + esc(_('quality.requestCount')) + ': ' + (record.request_count || record.total || 0) + '</p>';
+    out += '<div class="quality-dimensions">' + labels.map(function(name) {
+      var d = record.dimensions[name];
+      return d ? '<span><strong>' + esc(_('quality.dimension.' + name)) + '</strong> ' + (d.score == null ? '—' : d.score + '/100') + ' · ' + d.correct + '/' + d.total + '</span>' : '';
+    }).join('') + '</div>';
+    out += '<p>' + esc(_('quality.reliability')) + ': ' + record.reliability + '% · ' + esc(_('quality.errors')) + ': ' + record.error_count + ' · ' + esc(_('quality.truncated')) + ': ' + record.truncated_count + '</p>';
+    out += '<p>P50 / P95: ' + (record.p50_latency_ms == null ? '—' : record.p50_latency_ms + 'ms') + ' / ' + (record.p95_latency_ms == null ? '—' : record.p95_latency_ms + 'ms') + ' · ' + esc(_('quality.consistency')) + ': ' + (record.consistency == null ? '—' : record.consistency + '% (' + record.consistency_total + ')') + '</p>';
+    out += '<p>' + esc(_('quality.sampleInterval')) + ': ' + (record.sample_interval_95 || []).join('–') + '% · ' + esc(_('quality.costEstimate')) + ': ' + (record.estimated_cost_usd == null ? '—' : '$' + Number(record.estimated_cost_usd).toFixed(6)) + '</p>';
+    var usage = record.usage || {};
+    out += '<p>Tokens: ' + usage.input_tokens + ' / ' + usage.output_tokens + ' · ' + esc(usage.complete ? _('quality.usageComplete') : _('quality.usagePartial')) + '</p>';
+    out += '<p>' + esc(_('quality.identitySignal')) + ': ' + esc(record.identity_match == null ? _('quality.unknown') : record.identity_match ? _('quality.nameMatches') : _('quality.identityMismatch')) + ' · ' + esc((record.response_models || []).join(', ')) + '</p>';
+    (record.fingerprints || []).forEach(function(fp) {
+      var parts = [];
+      if (fp.system_fingerprint) parts.push('system_fingerprint=' + fp.system_fingerprint);
+      if (fp.service_tier) parts.push('service_tier=' + fp.service_tier);
+      if (fp.response_id) parts.push('response_id=' + fp.response_id);
+      Object.keys(fp.headers || {}).forEach(function(name) { parts.push(name + '=' + fp.headers[name]); });
+      if (parts.length) out += '<p>' + esc(_('quality.fingerprint') || 'Response fingerprint (unverified)') + ': ' + esc(parts.join(' · ')) + '</p>';
+    });
+    if (record.history && record.history.length) {
+      out += '<details class="quality-history"><summary>' + esc(_('quality.history')) + ' (' + record.history.length + ')</summary>' + record.history.map(function(run) {
+        return '<p>' + esc(run.checked_at || '') + ' · v' + esc(String(run.benchmark_version || '?')) + ' · ' + esc(run.profile || '') + ' · ' + esc(String(run.score == null ? '—' : run.score)) + '/100 · ' + esc(run.status || '') + ' · ' + esc(String(run.correct || 0)) + '/' + esc(String(run.total || 0)) + '</p>';
+      }).join('') + '</details>';
+    }
+  }
+  if (!record.results) {
+    out += '<button class="btn btn-sm" type="button" onclick="loadQualityReport(' + targetIndex + ')">' + esc(_('quality.loadSamples')) + '</button>';
+    return out + '</details>';
+  }
+  out += (record.results || []).map(function(item) {
+    var reason = item.reason || item.error || '';
+    return '<details class="quality-sample"><summary>' + esc(item.title || item.id) + ' #' + (item.repeat || 1) + ' · ' + esc(_('quality.status.' + (item.status || (item.correct ? 'passed' : 'failed')))) + ' · ' + esc(_('quality.reason.' + reason) || reason) + '</summary>' +
+      '<p>' + esc(_('quality.prompt')) + '</p><pre>' + esc(item.prompt || '') + '</pre>' +
+      '<p>' + esc(_('quality.expected')) + '</p><pre>' + esc(JSON.stringify(item.expected)) + '</pre>' +
+      '<p>' + esc(_('quality.actual')) + '</p><pre>' + esc(item.answer || item.error || '') + '</pre>' +
+      '<p>' + (item.latency_ms || 0) + 'ms · ' + esc(item.finish_reason || '') + (item.answer_clipped ? ' · ' + esc(_('quality.clipped')) : '') + '</p></details>';
+  }).join('');
+  return out + '</details>';
+}
+async function loadQualityReport(index) {
+  var row = (_qualityInspectionRows || [])[index];
+  if (!row) return;
+  var result = await api('/api/vendors/' + encodeURIComponent(row.vendor_id) + '/keys/' + encodeURIComponent(row.key_id) + '/models/' + encodeURIComponent(row.model) + '/quality');
+  if (result.error) { showToast(result.error, 'error'); return; }
+  row.quality = result;
+  renderQualityInspection();
+}
 function renderQualityInspection() {
   var body = $('qualityInspectionBody');
   if (!body) return;
@@ -1898,7 +2192,7 @@ function renderQualityInspection() {
     var arr = list.slice();
     if (sortMode === 'price_asc') arr.sort(function(a, b) { return (Number((a.price || {}).blended) || 1e9) - (Number((b.price || {}).blended) || 1e9); });
     else if (sortMode === 'price_desc') arr.sort(function(a, b) { return (Number((b.price || {}).blended) || -1) - (Number((a.price || {}).blended) || -1); });
-    else if (sortMode === 'score_desc') arr.sort(function(a, b) { return (Number(b.quality && b.quality.score) || -1) - (Number(a.quality && a.quality.score) || -1); });
+    else if (sortMode === 'score_desc') arr.sort(function(a, b) { return (qualityChecked(b) ? Number(b.quality.score) : -1) - (qualityChecked(a) ? Number(a.quality.score) : -1); });
     else arr.sort(function(a, b) { return String(a.model).localeCompare(String(b.model)); });
     return arr;
   }
@@ -1909,13 +2203,13 @@ function renderQualityInspection() {
     return '<span class="model-price-tag ' + cls + '" title="input $' + (p.input||0) + ' / output $' + (p.output||0) + ' per 1M' + (p.known ? '' : ' (estimated)') + '">$' + (p.blended < 0.01 ? p.blended.toFixed(4) : p.blended.toFixed(2)) + '/M</span>';
   }
   var locations = (_qualityInspectionRows || []).filter(function(row) {
-    if (state === 'checked' && !row.quality_checked) return false;
-    if (state === 'unchecked' && row.quality_checked) return false;
+    if (state === 'checked' && !qualityChecked(row)) return false;
+    if (state === 'unchecked' && qualityChecked(row)) return false;
     if (vendorId && row.vendor_id !== vendorId) return false;
     if (q && (String(row.vendor_name) + ' ' + String(row.model)).toLowerCase().indexOf(q) < 0) return false;
     return true;
   });
-  var checked = (_qualityInspectionRows || []).filter(function(row) { return row.quality_checked; }).length;
+  var checked = (_qualityInspectionRows || []).filter(qualityChecked).length;
   var summary = $('qualityInspectionSummary');
   if (summary) summary.textContent = (_('quality.inspectionSummary') || '{visible} shown · {checked} checked · {total} total').replace('{visible}', fmtNum(locations.length)).replace('{checked}', fmtNum(checked)).replace('{total}', fmtNum((_qualityInspectionRows || []).length));
   if (!locations.length) { body.innerHTML = '<tr><td colspan="4" class="todo-empty">' + esc(_('quality.empty') || 'No models') + '</td></tr>'; setPager('quality', body, { total: 0 }); return; }
@@ -1927,13 +2221,15 @@ function renderQualityInspection() {
     return String(byVendor[a][0].vendor_name).localeCompare(String(byVendor[b][0].vendor_name));
   });
   pagerRegister('quality', renderQualityInspection);
-  pagerSignature('quality', [q, state, vendorId, sortMode].join('|'));
+  var settings = qualitySettings();
+  pagerSignature('quality', [q, state, vendorId, sortMode, settings.profile, settings.repeats].join('|'));
   var page = pagerSlice('quality', vendorKeys);
+  queueVisibleVendorRatios(page.rows.map(function(id) { return byVendor[id][0]; }));
   setPager('quality', body, page);
   body.innerHTML = page.rows.map(function(vendorKey) {
     var rows = sortModels(byVendor[vendorKey]);
     var vendor = rows[0];
-    var checkedRows = rows.filter(function(row) { return row.quality_checked; });
+    var checkedRows = rows.filter(qualityChecked);
     var scores = checkedRows.map(function(row) { return Number(row.quality && row.quality.score); }).filter(Number.isFinite);
     var average = scores.length ? Math.round(scores.reduce(function(total, score) { return total + score; }, 0) / scores.length) : null;
     // Price range across this vendor's models
@@ -1953,22 +2249,16 @@ function renderQualityInspection() {
     html += rows.map(function(row) {
       var score = row.quality && row.quality.score != null ? Number(row.quality.score) : null;
       var targetIndex = _qualityInspectionRows.indexOf(row);
-      var modelStatusClass = !row.quality_checked ? 'quality-status-unchecked' : (score >= 75 ? 'quality-status-good' : 'quality-status-poor');
-      var modelStatusText = !row.quality_checked ? (_('quality.unchecked') || 'Not checked') : (score >= 75 ? (_('quality.checked') || 'Checked') : (_('quality.lowQuality') || 'Low quality'));
+      var current = qualityChecked(row);
+      var modelStatusClass = !current ? 'quality-status-unchecked' : (score >= 75 ? 'quality-status-good' : 'quality-status-poor');
+      var modelStatusText = !current ? (row.quality ? _('quality.needsRerun') : _('quality.unchecked')) : (score >= 75 ? _('quality.checked') : _('quality.lowQuality'));
       var q = row.quality || {};
-      var breakdown = row.quality_checked
-        ? ((_('quality.scBreakdown') || 'Accuracy {acc}/60 · Latency {lat}/15 · Identity {idn}/10 · Price {prc}/15')
-            .replace('{acc}', q.accuracy_score != null ? q.accuracy_score : '-')
-            .replace('{lat}', q.latency_score != null ? q.latency_score : '-')
-            .replace('{idn}', q.identity_score != null ? q.identity_score : '-')
-            .replace('{prc}', q.price_score != null ? q.price_score : '-'))
-        : '';
       return '<tr class="quality-model-row">' +
         '<td><span class="quality-model-branch">└</span><code title="' + esc(row.model) + '">' + esc(row.model) + '</code>' + priceLabel(row) + ' ' + _ratioBadge(row.vendor_id, row.model) + '</td>' +
-        '<td><span class="quality-status-pill ' + modelStatusClass + '">' + esc(modelStatusText) + '</span></td>' +
-        '<td>' + (score == null ? '—' : '<strong class="quality-table-score" title="' + esc(breakdown) + '">' + score + '</strong>') + (row.model_syncable ? '' : ' <span class="model-sync-state">' + esc(_('models.notSyncable') || 'Endpoint not verified') + '</span>') + '</td>' +
-        '<td><button class="btn btn-sm" type="button" onclick="runQualityInspectionTarget(' + targetIndex + ')">' + esc(row.quality_checked ? (_('quality.rerun') || 'Rerun') : (_('quality.runOne') || 'Evaluate')) + '</button></td>' +
-      '</tr>';
+        '<td><span class="quality-status-pill ' + modelStatusClass + '">' + esc(modelStatusText) + '</span>' + (current ? ' <small>' + score + '/100</small>' : '') + '</td>' +
+        '<td>' + (current ? '<span>' + (q.correct || 0) + '/' + (q.total || 0) + '</span>' : '—') + (row.model_syncable ? '' : ' <span class="model-sync-state">' + esc(_('models.notSyncable') || 'Endpoint not verified') + '</span>') + '</td>' +
+        '<td><button class="btn btn-sm" type="button" onclick="runQualityInspectionTarget(' + targetIndex + ')">' + esc(row.quality ? _('quality.rerun') : _('quality.runOne')) + '</button></td>' +
+      '</tr>' + (row.quality ? '<tr><td colspan="4">' + qualityReport(row.quality, targetIndex) + '</td></tr>' : '');
     }).join('');
     return html;
   }).join('');
@@ -1984,7 +2274,7 @@ function toggleQualityVendor(index) {
 async function runQualityInspectionTarget(index) {
   var target = (_qualityInspectionRows || [])[index];
   if (!target) return;
-  return runQualityTargets([target]);
+  return runQualityTargets([target], _('quality.evaluatingModel') + ': ' + target.model);
 }
 
 async function runVendorQualityInspection(index) {
@@ -1992,35 +2282,66 @@ async function runVendorQualityInspection(index) {
   if (!source) return;
   var targets = (_qualityInspectionRows || []).filter(function(row) { return row.vendor_id === source.vendor_id; });
   if (!targets.length) { showToast(_('quality.noTargets') || 'No models in this scope', 'info'); return; }
-  return runQualityTargets(targets);
+  return runQualityTargets(targets, _('quality.evaluatingVendor') + ': ' + source.vendor_name);
 }
 
 async function runQualityInspection(mode) {
-  var rows = (_qualityInspectionRows || []).filter(function(row) { return mode === 'all' || !row.quality_checked; });
+  var rows = (_qualityInspectionRows || []).filter(function(row) { return mode === 'all' || !qualityChecked(row); });
   if (!rows.length) { showToast(_('quality.noTargets') || 'No models in this scope', 'info'); return; }
   return runQualityTargets(rows);
 }
 
-async function runQualityTargets(targets) {
-  var taskId = createTask({ type: 'quality', title: _('quality.evaluatingAll') || 'Evaluating model quality', detail: '0 / ' + targets.length, cur: 0, total: targets.length });
+async function runQualityTargets(targets, title) {
+  targets = targets.filter(function(row) { return row.model_syncable; });
+  if (!targets.length) { showToast(_('quality.noTargets'), 'info'); return; }
+  var options = qualitySettings();
+  var requests = targets.length * ({standard:44, community:8, quick:12}[options.profile]) * options.repeats;
+  if (!confirm((_('quality.confirmRun') || 'Run {count} test tasks?').replace('{count}', requests))) return;
+  var taskId = createTask({ type: 'quality', title: title || _('quality.evaluatingAll'), detail: '0 / ' + targets.length, cur: 0, total: requests });
   var ok = 0, fail = 0, done = 0, next = 0;
+  var errors = [];
+  var active = {};
+  var counts = {};
+  function report(i, event) {
+    counts[i] = event.completed || 0;
+    active[i] = qualityProgressText(event);
+    updateTask(taskId, {cur: Object.values(counts).reduce(function(a, b) { return a + b; }, 0), total: requests,
+      detail: Object.values(active).join(' · ')});
+  }
   async function worker() {
     while (true) {
       var i = next++;
       if (i >= targets.length) return;
+      if (_qualityCancelled.has(taskId)) return;
       var target = targets[i];
-      try { var res = await api('/api/vendors/' + target.vendor_id + '/keys/' + target.key_id + '/models/' + encodeURIComponent(target.model) + '/quality', { method: 'POST' }); if (res.error) throw new Error(res.error); ok++; }
-      catch (e) { fail++; }
+      active[i] = target.model;
+      try { var res = await runQualityJob('/api/vendors/' + encodeURIComponent(target.vendor_id) + '/keys/' + encodeURIComponent(target.key_id) + '/models/' + encodeURIComponent(target.model) + '/quality', options, taskId, function(event) { report(i, event); }); if (res.error || res.status !== 'completed') throw new Error(qualityFailureReason(res)); ok++; }
+      catch (e) {
+        fail++;
+        var failure = (target.vendor_name || target.vendor_id) + ' / ' + target.model + ': ' + String(e && e.message || e);
+        errors.push(failure);
+        updateTask(taskId, {
+          detail: ((_('quality.batchResult') || '{ok} completed, {fail} failed').replace('{ok}', ok).replace('{fail}', fail)) + ' · ' + failure,
+          error: errors.join('\n'),
+        });
+      }
+      delete active[i];
       done++;
-      updateTask(taskId, { cur: done, total: targets.length, detail: (target.vendor_name || target.model) + ' · ' + done + '/' + targets.length });
     }
   }
   await Promise.all([worker(), worker()]);
   var detail = (_('quality.batchResult') || '{ok} completed, {fail} failed').replace('{ok}', ok).replace('{fail}', fail);
-  completeTask(taskId, { status: fail ? (ok ? 'partial' : 'error') : 'success', error: fail && !ok ? detail : '', detail: detail, cur: targets.length, total: targets.length });
+  if (_qualityCancelled.has(taskId)) detail = _('quality.cancelled');
+  if (errors.length) detail += ' · ' + errors.join(' · ');
+  var failureDetail = errors.join('\n');
+  completeTask(taskId, {
+    status: fail || _qualityCancelled.has(taskId) ? (ok ? 'partial' : 'error') : 'success',
+    error: failureDetail,
+    detail: detail,
+  });
   showToast(detail, fail ? 'error' : 'success');
   await loadQualityInspection();
-  return { ok: ok, fail: fail, total: targets.length };
+  return { ok: ok, fail: fail, total: targets.length, errors: errors };
 }
 
 function filterModelsCatalog() {
@@ -2136,6 +2457,7 @@ function openModelLocation(vendorId, keyId) {
 
 var _accountsData = [];
 var _accountsMeta = [];
+var _accountsPool = {};
 var _accountsType = '';
 var _accountLoginPoll = null;
 
@@ -2150,14 +2472,19 @@ async function refreshAccounts() {
   }
   _accountsData = data.accounts || [];
   _accountsMeta = data.providers || [];
+  _accountsPool = {};
+  (data.pool && data.pool.accounts || []).forEach(function(row) { _accountsPool[String(row.id)] = row; });
   var stats = data.stats || {};
+  var pool = data.pool || {};
   renderAccountTabs();
   updateAccountsTabs(stats);
   var statsEl = document.getElementById('accountsStats');
   if (statsEl) {
     statsEl.innerHTML =
       '<div class="stat-card success"><div class="stat-value">' + (stats.active || 0) + '</div><div class="stat-label">' + esc(_('accounts.active') || '启用') + '</div></div>' +
-      '<div class="stat-card"><div class="stat-value">' + (stats.total || 0) + '</div><div class="stat-label">' + esc(_('accounts.total') || '全部账号') + '</div></div>';
+       '<div class="stat-card"><div class="stat-value">' + (stats.total || 0) + '</div><div class="stat-label">' + esc(_('accounts.total') || '全部账号') + '</div></div>' +
+       '<div class="stat-card success"><div class="stat-value">' + (pool.eligible || 0) + '</div><div class="stat-label">' + esc(_('accounts.poolEligible') || '池中可用') + '</div></div>' +
+       '<div class="stat-card"><div class="stat-value">' + (pool.blocked || 0) + '</div><div class="stat-label">' + esc(_('accounts.poolBlocked') || '池中阻断') + '</div></div>';
   }
   renderAccounts();
 }
@@ -2205,10 +2532,23 @@ function setAccountsType(type) {
   renderAccounts();
 }
 
-function _quotaCell(q) {
-  if (!q) return '<span class="muted">' + esc(_('accounts.unchecked') || '未查询') + '</span>';
-  if (q.status === 'unsupported') return '<span class="muted">' + esc(_('accounts.quotaUnsupported') || '无官方额度') + '</span>';
-  if (q.status === 'error') return '<span class="status-bad" title="' + esc(q.lastError || '') + '">' + esc(_('accounts.quotaError') || '查询失败') + '</span>';
+function _poolReason(reason) {
+  var labels = {
+    quota_exhausted: _('accounts.poolQuotaExhausted') || 'Quota exhausted',
+    access_token_expired: _('accounts.poolTokenExpired') || 'Access token expired',
+    account_disabled: _('accounts.poolAccountDisabled') || 'Account disabled',
+    account_expired: _('accounts.poolAccountExpired') || 'Account expired'
+  };
+  return labels[reason] || '';
+}
+
+function _quotaCell(q, poolRow) {
+  var reason = poolRow && poolRow.eligibility && !poolRow.eligibility.eligible
+    ? _poolReason(poolRow.eligibility.reason) : '';
+  var reasonHtml = reason ? '<div class="status-bad" title="' + esc(reason) + '">' + esc(reason) + '</div>' : '';
+  if (!q) return '<span class="muted">' + esc(_('accounts.unchecked') || '未查询') + '</span>' + reasonHtml;
+  if (q.status === 'unsupported') return '<span class="muted">' + esc(_('accounts.quotaUnsupported') || '无官方额度') + '</span>' + reasonHtml;
+  if (q.status === 'error') return '<span class="status-bad" title="' + esc(q.lastError || '') + '">' + esc(_('accounts.quotaError') || '查询失败') + '</span>' + reasonHtml;
   var w = q.windows || {};
   function one(node) {
     if (!node || node.supported === false) return '—';
@@ -2216,7 +2556,8 @@ function _quotaCell(q) {
     return Number(node.remaining).toFixed(0) + '%';
   }
   return '<strong>' + one(w.fiveHour) + ' / ' + one(w.sevenDay) + '</strong>' +
-    (q.lastSyncAt ? '<div class="account-provider">' + esc(String(q.lastSyncAt).slice(5, 16).replace('T', ' ')) + '</div>' : '');
+    (q.lastSyncAt ? '<div class="account-provider">' + esc(String(q.lastSyncAt).slice(5, 16).replace('T', ' ')) + '</div>' : '') +
+    reasonHtml;
 }
 
 function renderAccounts() {
@@ -2241,6 +2582,7 @@ function renderAccounts() {
     var status = (item.status === 'disabled') ? '<span class="status-bad">' + esc(_('badge.disabled')) + '</span>'
       : '<span class="status-ok">' + esc(_('accounts.enabled') || '启用') + '</span>';
     var meta = _accountsMeta.filter(function(m) { return m.provider === item.provider; })[0] || {};
+    var poolRow = _accountsPool[String(item.id)] || null;
     var switchBtn = meta.supports_switch
       ? '<button class="btn btn-sm btn-primary" onclick="activateAccount(\'' + id + '\')">' + esc(_('accounts.activate') || '切换') + '</button>'
       : '<button class="btn btn-sm" disabled title="' + esc(meta.install_hint || _('accounts.noSwitch') || '该类型暂不支持写入切换') + '">' + esc(_('accounts.activate') || '切换') + '</button>';
@@ -2250,7 +2592,7 @@ function renderAccounts() {
         '<div class="account-key-mask">' + esc(item.token_preview || '') + '</div></td>' +
       '<td><span class="account-type account-type-' + esc(item.provider) + '">' + esc(item.provider_label || item.provider) + '</span></td>' +
       '<td>' + esc(item.plan_type || '—') + '</td>' +
-      '<td>' + _quotaCell(item.quota) + '</td>' +
+       '<td>' + _quotaCell(item.quota, poolRow) + '</td>' +
       '<td>' + tokenState + (item.can_refresh ? '' : '<div class="account-provider">' + esc(_('accounts.noRefresh') || '不可刷新') + '</div>') + '</td>' +
       '<td>' + status + '</td>' +
       '<td class="accounts-actions">' +
@@ -2870,17 +3212,350 @@ function renderTaskCenter() {
       '</div>' +
       '<div class="task-title">' + esc(t.title || '') + '</div>' +
       (detail ? '<div class="task-detail">' + esc(detail) + '</div>' : '') +
+      (t.type === 'quality' && t.status === 'running' ? '<button class="btn btn-sm" onclick="cancelQualityTask(\'' + t.id + '\')">' + esc(_('quality.cancel')) + '</button>' : '') +
       '<div class="task-progress-bar"><span style="width:' + pct + '%"></span></div>' +
       (progressText ? '<div class="task-progress-text">' + esc(progressText) + '</div>' : '') +
     '</div>';
   }).join('');
 }
 
+// ── Monitoring Center ────────────────────
+
+var _monitorItems = [];
+var _monitorSessions = [];
+var _monitorMapObserver;
+var _monitorLoadVersion = 0;
+var _monitorLoading = false;
+var _monitorRefreshPending = false;
+var _monitorRefreshTimer = setInterval(function() {
+  var view = $('view-monitoring');
+  if (view && view.classList.contains('active') && !_monitorLoading) loadMonitoringCenter();
+}, 5000);
+function _monitorStatusLabel(status) {
+  var display = {working:'running', blocked:'waiting', open:'idle', waiting:'waitingConfirmation'}[status] || status;
+  var key = 'monitor.' + display;
+  return _(key) === key ? status : _(key);
+}
+
+async function loadMonitoringCenter() {
+  var list = $('monitorList');
+  if (!list) return;
+  if (_monitorLoading) { _monitorRefreshPending=true; return; }
+  _monitorLoading = true;
+  var version = ++_monitorLoadVersion;
+  var params = new URLSearchParams();
+  var status = $('monitorStatusFilter') && $('monitorStatusFilter').value;
+  var query = $('monitorSearch') && $('monitorSearch').value.trim();
+  if (status) params.set('status', status);
+  if (query) params.set('q', query);
+  try {
+    var results = await Promise.all([
+      api('/api/monitoring/tasks' + (params.size ? '?' + params.toString() : '')),
+      api('/api/monitoring/sessions'),
+      api('/api/monitoring/engines')
+    ]);
+    var result = results[0], sessionResult = results[1], engineResult = results[2];
+    if (version !== _monitorLoadVersion) return;
+    if (!result || result.error) throw Object.assign(new Error(result && result.error || 'request_failed'), {status:result && result.status});
+    if (!sessionResult || sessionResult.error) throw Object.assign(new Error(sessionResult && sessionResult.error || 'request_failed'), {status:sessionResult && sessionResult.status});
+    if (!engineResult || engineResult.error) throw Object.assign(new Error(engineResult && engineResult.error || 'request_failed'), {status:engineResult && engineResult.status});
+    _monitorItems = result.items || [];
+    renderMonitorSessions(sessionResult);
+    renderMonitorEngines(engineResult);
+    renderMonitoringCenter();
+  } catch (error) {
+    if (version !== _monitorLoadVersion) return;
+    var detail = error.status === 404 ? _('monitor.apiNotLoaded') : error.message || '';
+    var unavailable = '<div class="empty-state">' + esc(_('monitor.unavailable')) + ': ' + esc(detail) + '</div>';
+    list.innerHTML = $('monitorSessions').innerHTML = $('monitorEngines').innerHTML = unavailable;
+    _monitorMapObserver?.disconnect();
+    _monitorSessions = [];
+    $('monitorVendorFilter').replaceChildren();
+    $('monitorKeyFilter').replaceChildren();
+    $('monitorSummary').textContent = $('monitorSessionCount').textContent = '';
+  } finally {
+    _monitorLoading = false;
+    if (_monitorRefreshPending) {
+      _monitorRefreshPending=false;
+      queueMicrotask(loadMonitoringCenter);
+    }
+  }
+}
+
+function renderMonitorEngines(data) {
+  var root=$('monitorEngines'), count=$('monitorEngineCount');
+  if (!root) return;
+  var items=data.items || [];
+  if (count) count.textContent=String(items.length)+' '+_('monitor.enginesCount');
+  root.innerHTML=items.map(function(engine){
+    var state=engine.running?'running':engine.installed?'stopped':'notInstalled';
+    var coverage=_(engine.session_observation==='native'?'monitor.engineNative':'monitor.engineUnavailable');
+    var sessions=engine.sessions ? _('monitor.engineSessions').replace('{count}',String(engine.sessions)) : _('monitor.engineNoSessions');
+    return '<article class="monitor-engine-card"><div class="monitor-engine-card-head"><strong>'+esc(engine.name)+'</strong><span class="monitor-status monitor-status-'+(engine.running?'running':'open')+'">'+esc(_('monitor.engine.'+state))+'</span></div>'+
+      '<div class="form-hint">'+esc(coverage)+'</div><div class="monitor-meta">'+esc(sessions)+'</div>'+
+      (engine.version?'<div class="monitor-meta">'+esc(_('monitor.engineVersion'))+': '+esc(engine.version)+'</div>':'')+'</article>';
+  }).join('') || '<div class="empty-state">'+esc(_('monitor.enginesEmpty'))+'</div>';
+}
+
+function monitorSessionRoute(session) {
+  var native=['opencode','codex_cli','codex_agent'].includes(session.source);
+  var direct=session.status==='running' && session.backend!=='gateway_group';
+  var vendor=native?session.vendor_name:direct?session.selected_vendor:session.actual_vendor;
+  var key=native?session.key_name:direct?session.selected_key:session.actual_key;
+  var vendorId=native||direct?session.vendor_id:session.actual_vendor_id;
+  var keyId=native||direct?session.key_id:session.actual_key_id;
+  var vendorIdentity=JSON.stringify(vendorId ? ['id',vendorId] : vendor ? ['label',vendor] : []);
+  return {vendorIdentity:vendorIdentity,
+    keyIdentity:JSON.stringify([vendorIdentity, keyId ? ['id',keyId] : key ? ['label',key] : []]),
+    vendor:vendor||_('monitor.unknownVendor'), key:key||_('monitor.unknownKey')};
+}
+
+function monitorMapOptions(select, label, entries) {
+  var choices=new Map(entries);
+  var old=select.value;
+  var selected=select.ownerDocument.activeElement===select && old && choices.has(old);
+  var options=[new Option(label, '')];
+  Array.from(choices).sort(function(a,b){return a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]);})
+    .forEach(function(entry){options.push(new Option(entry[1], entry[0]));});
+  if (options.length!==select.options.length || options.some(function(option,i){
+    return option.value!==select.options[i].value || option.text!==select.options[i].text;
+  })) select.replaceChildren(...options);
+  select.value=selected || choices.has(old)?old:'';
+  select.disabled=!choices.size;
+  return select.value;
+}
+
+function renderMonitorSessions(data) {
+  var root=$('monitorSessions'), count=$('monitorSessionCount');
+  if (!root) return;
+  if (data) _monitorSessions=data.items || [];
+  var rows=_monitorSessions.map(function(session){return {session:session, ...monitorSessionRoute(session)};});
+  var vendorFilter=monitorMapOptions($('monitorVendorFilter'), _('monitor.allVendors'), rows.map(function(row){return [row.vendorIdentity,row.vendor];}));
+  var keyFilter=monitorMapOptions($('monitorKeyFilter'), _('monitor.allKeys'), rows.filter(function(row){return !vendorFilter || row.vendorIdentity===vendorFilter;})
+    .map(function(row){return [row.keyIdentity,vendorFilter?row.key:row.vendor+' / '+row.key];}));
+  var query=($('monitorSearch')?.value || '').trim().toLocaleLowerCase();
+  var status=$('monitorStatusFilter')?.value || '';
+  rows=rows.filter(function(row){
+    var s=row.session;
+    return (!vendorFilter || vendorFilter===row.vendorIdentity) && (!keyFilter || keyFilter===row.keyIdentity) &&
+      (!status || s.status===status || (status==='completed' && s.status==='open' && s.last_result==='completed')) &&
+      (!query || [s.session_id,s.backend,s.model,s.title,s.directory,row.vendor,row.key].some(function(value){
+        return String(value || '').toLocaleLowerCase().includes(query);
+      }));
+  }).sort(function(a,b){
+    return a.vendor.localeCompare(b.vendor) || a.vendorIdentity.localeCompare(b.vendorIdentity) ||
+      a.key.localeCompare(b.key) || a.keyIdentity.localeCompare(b.keyIdentity) || a.session.session_id.localeCompare(b.session.session_id);
+  });
+  var label=String(rows.length)+' '+_('monitor.activeSessions');
+  if (count && count.textContent!==label) count.textContent=label;
+  var vendors=new Map();
+  rows.forEach(function(row){
+    if (!vendors.has(row.vendorIdentity)) vendors.set(row.vendorIdentity, {name:row.vendor, keys:new Map(), count:0});
+    var vendor=vendors.get(row.vendorIdentity);
+    vendor.count++;
+    if (!vendor.keys.has(row.keyIdentity)) vendor.keys.set(row.keyIdentity, {name:row.key, sessions:[]});
+    vendor.keys.get(row.keyIdentity).sessions.push(row.session);
+  });
+
+  function leaf(session) {
+    // Session IDs emitted by the native adapters and chat API are URL-safe; still escape attribute values.
+    var id=esc(session.session_id).replace(/"/g, '&quot;');
+    return '<article class="monitor-map-branch"><details class="monitor-map-card" data-monitor-leaf="'+id+'"><summary class="monitor-leaf-node">'+
+      '<span class="monitor-leaf-title"><strong>'+esc(session.title || session.session_id)+'</strong><small>'+esc(session.backend || 'web_chat')+'</small></span>'+
+      '<span class="monitor-status monitor-status-'+esc(String(session.status).replace(/[^a-z_-]/g,''))+'">'+esc(_monitorStatusLabel(session.status))+'</span></summary>'+
+      '<div class="monitor-leaf-body"><div class="form-hint">'+esc(session.session_id)+' · '+esc(session.model || _('monitor.notSelected'))+'</div>'+
+      (session.directory?'<div class="monitor-meta">'+esc(_('monitor.project'))+': '+esc(session.directory)+'</div>':'')+
+      (session.source==='opencode'?'<div class="monitor-instruction"><textarea rows="2" maxlength="12000" aria-label="'+esc(_('monitor.instructionPlaceholder')).replace(/"/g,'&quot;')+'"></textarea><button type="button" class="btn btn-sm" onclick="sendMonitorInstruction(this.closest(\'[data-monitor-leaf]\').dataset.monitorLeaf,this)">'+esc(_('monitor.sendInstruction'))+'</button></div>':'<div class="form-hint monitor-instruction-unavailable">'+esc(_('monitor.instructionUnsupported'))+'</div>')+
+      '<details class="monitor-history" data-session-detail="'+id+'" ontoggle="if(this.open)loadMonitorSessionHistory(this)"><summary>'+esc(_('monitor.history'))+'</summary><div class="monitor-session-history"></div></details></div></details></article>';
+  }
+  var tree=Array.from(vendors,function(entry){
+    var hue=0;
+    for (var c of entry[0]) hue=(hue*31+c.codePointAt(0))%360;
+    var vendor=entry[1];
+    var keys=Array.from(vendor.keys.values(),function(key){
+      return '<section class="monitor-tree-key"><div class="monitor-tree-key-node"><svg width="15" height="15" aria-hidden="true"><use href="#ico-key"/></svg><strong>'+esc(key.name)+'</strong><span class="monitor-tree-count">'+key.sessions.length+'</span></div><div class="monitor-tree-sessions">'+key.sessions.map(leaf).join('')+'</div></section>';
+    }).join('');
+    return '<section class="monitor-tree-vendor" style="--branch-hue:'+hue+'"><div class="monitor-tree-vendor-node"><strong>'+esc(vendor.name)+'</strong><span class="monitor-tree-count">'+vendor.count+'</span></div><div class="monitor-tree-keys">'+keys+'</div></section>';
+  }).join('');
+  var markup='<div class="monitor-map"><svg class="monitor-map-edges" aria-hidden="true"></svg><div class="monitor-map-root"><span class="monitor-map-mark" aria-hidden="true">AI</span><strong>AI-SWITCH</strong><small>'+esc(_('monitor.mapRoot'))+'</small></div><div class="monitor-map-branches">'+(tree||'<div class="empty-state">'+esc(_('monitor.emptySessions'))+'</div>')+'</div></div>';
+  var signature=rows.map(function(row){
+    var s=row.session;
+    return [s.session_id,s.title,s.backend,s.model,s.directory,s.status,s.last_result,s.source,
+      s.updated_at,s.vendor_id,s.key_id,row.vendor,row.key].join('\u001f');
+  }).join('\u001e');
+  if (root.firstElementChild?.classList.contains('monitor-map') && root._monitorSignature===signature) return;
+  root._monitorSignature=signature;
+  root._monitorMarkup=markup;
+  var focused=document.activeElement;
+  var focusLeaf=focused?.closest?.('[data-monitor-leaf]')?.dataset.monitorLeaf;
+  var focusSelector=focused?.matches?.('.monitor-instruction textarea')?'.monitor-instruction textarea':
+    focused?.matches?.('.monitor-instruction button')?'.monitor-instruction button':null;
+  var previous=new Map(Array.from(root.querySelectorAll('[data-monitor-leaf]'), function(node){return [node.dataset.monitorLeaf,node];}));
+  var template=document.createElement('template');
+  template.innerHTML=markup;
+  template.content.querySelectorAll('[data-monitor-leaf]').forEach(function(node){
+    var old=previous.get(node.dataset.monitorLeaf);
+    if (!old) return;
+    node.open=old.open;
+    ['.monitor-instruction','.monitor-history'].forEach(function(selector){
+      var control=old.querySelector(selector);
+      if (control) node.querySelector(selector)?.replaceWith(control);
+    });
+  });
+  root.replaceChildren(template.content);
+  if (root.contains(focused)) focused.focus({preventScroll:true});
+  else if (focusLeaf && focusSelector) root.querySelector('[data-monitor-leaf="'+CSS.escape(focusLeaf)+'"] '+focusSelector)?.focus({preventScroll:true});
+  var map=root.firstElementChild;
+  _monitorMapObserver?.disconnect();
+  _monitorMapObserver=new ResizeObserver(function(){drawMonitorMapEdges(map);});
+  _monitorMapObserver.observe(map);
+  map.querySelectorAll('.monitor-map-root, .monitor-tree-vendor-node, .monitor-tree-key-node, .monitor-map-card')
+    .forEach(function(node){_monitorMapObserver.observe(node);});
+  drawMonitorMapEdges(map);
+}
+
+function drawMonitorMapEdges(map) {
+  var edges=map.querySelector('.monitor-map-edges');
+  var bounds=map.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  var vertical=getComputedStyle(map).getPropertyValue('--mindmap-direction').trim()==='vertical';
+  var fragment=document.createDocumentFragment();
+  function link(parent, child, vendor) {
+    var a=parent.getBoundingClientRect(), b=child.getBoundingClientRect();
+    var x0=(vertical?a.left+14:a.right)-bounds.left, y0=(vertical?a.bottom:a.top+a.height/2)-bounds.top;
+    var x1=b.left-bounds.left, y1=b.top+b.height/2-bounds.top;
+    var mid=(x0+x1)/2;
+    var trunk=x0-12, yBus=y0+12;
+    var d=vertical?`M ${x0} ${y0} V ${yBus} H ${trunk} V ${y1} H ${x1}`:
+      `M ${x0} ${y0} C ${mid} ${y0}, ${mid} ${y1}, ${x1} ${y1}`;
+    var path=document.createElementNS('http://www.w3.org/2000/svg','path');
+    path.setAttribute('d',d);
+    path.style.setProperty('--branch-hue',vendor.style.getPropertyValue('--branch-hue'));
+    fragment.append(path);
+  }
+  var root=map.querySelector('.monitor-map-root');
+  map.querySelectorAll('.monitor-tree-vendor').forEach(function(vendor){
+    var supplier=vendor.firstElementChild;
+    link(root,supplier,vendor);
+    vendor.querySelectorAll('.monitor-tree-key').forEach(function(group){
+      var key=group.firstElementChild;
+      link(supplier,key,vendor);
+      group.querySelectorAll('.monitor-leaf-node').forEach(function(leaf){link(key,leaf,vendor);});
+    });
+  });
+  edges.replaceChildren(fragment);
+}
+
+async function loadMonitorSessionHistory(details) {
+  var output=details.querySelector('.monitor-session-history');
+  if (!output || output.dataset.loaded==='1' || output.dataset.loading==='1') return;
+  output.dataset.loading='1'; output.textContent=_('monitor.loading');
+  try {
+    var result=await api('/api/monitoring/sessions/'+encodeURIComponent(details.dataset.sessionDetail));
+    if (result && result.error) throw new Error(result.error);
+    output.textContent=(result.events||[]).map(function(event){return event.at+' · '+event.status;}).join('\n') || _('monitor.emptyHistory');
+    output.dataset.loaded='1';
+  } catch (error) { output.textContent=error.message || _('monitor.commandFailed'); }
+  finally { delete output.dataset.loading; }
+}
+
+async function sendMonitorInstruction(sessionId, button) {
+  var card=button && button.closest('.monitor-map-card');
+  var input=card && card.querySelector('.monitor-instruction textarea');
+  var text=input && input.value.trim();
+  if (!text) { showToast(_('monitor.instructionEmpty'),'error'); return; }
+  button.disabled=true;
+  try {
+    var result=await api('/api/monitoring/sessions/'+encodeURIComponent(sessionId)+'/instructions',{
+      method:'POST',body:JSON.stringify({text:text})
+    });
+    if (!result || result.error) throw new Error(result && result.error || 'request_failed');
+    input.value='';
+    showToast(_('monitor.instructionAccepted'),'success');
+    await loadMonitoringCenter();
+  } catch (error) {
+    var message=error.message==='session_busy' ? _('monitor.instructionBusy') :
+      error.message==='client_not_supported' ? _('monitor.instructionUnsupported') :
+      error.message==='session_not_open' ? _('monitor.instructionSessionClosed') : _('monitor.instructionFailed');
+    showToast(message,'error');
+  } finally { button.disabled=false; }
+}
+
+function renderMonitoringCenter() {
+  var list = $('monitorList'), summary = $('monitorSummary');
+  if (!list) return;
+  var counts = {running:0, queued:0, waiting:0, ending:0, interrupted:0, completed:0, failed:0, cancelled:0};
+  _monitorItems.forEach(function(item) {
+    var status=({working:'running',blocked:'waiting'})[item.status] || item.status;
+    if (counts[status] !== undefined) counts[status]++;
+  });
+  if (summary) summary.innerHTML = Object.keys(counts).map(function(status) {
+    return '<span><strong>' + counts[status] + '</strong> ' + esc(_monitorStatusLabel(status)) + '</span>';
+  }).join('');
+  if (!_monitorItems.length) {
+    list.innerHTML = '<div class="empty-state">' + esc(_('monitor.empty')) + '</div>';
+    return;
+  }
+  list.innerHTML = _monitorItems.map(function(item, index) {
+    var status = String(item.status || 'unknown');
+    var source = item.source === 'external_agent' ? (item.backend || item.source) : item.source;
+    var vendorKey = [item.vendor_name || item.vendor, item.key_name || item.key].filter(Boolean).join(' · ');
+    var progress = item.progress && typeof item.progress === 'object'
+      ? Object.keys(item.progress).map(function(k) { return k + ': ' + item.progress[k]; }).join(' · ')
+      : (item.progress || '');
+    var controls = item.source === 'external_agent' && (item.controls || []).includes('continue')
+      ? '<button class="btn btn-sm" onclick="monitorCommand(' + index + ',\'continue\')">' + esc(_('monitor.continue')) + '</button>' : '';
+    if ((item.controls || []).includes('end')) controls += '<button class="btn btn-sm btn-ghost" onclick="monitorCommand(' + index + ',\'end\')">' + esc(_('monitor.end')) + '</button>';
+    var events = item.events || [];
+    var history = events.length ? '<details class="monitor-history"><summary>' + esc(_('monitor.history')) + ' (' + events.length + ')</summary>' + events.slice(-8).map(function(event) {
+      return '<div>' + esc(event.at || '') + ' · ' + esc(event.type || '') + ' · ' + esc(event.status || event.command || '') + (event.state ? ' (' + esc(event.state) + ')' : '') + '</div>';
+    }).join('') + '</details>' : '';
+    var detail = item.source === 'external_agent'
+      ? '<a href="#" onclick="openMonitorAgent(' + index + ');return false">' + esc(_('monitor.details')) + '</a>' : '';
+    return '<article class="monitor-card"><div class="monitor-card-head"><div><strong>' + esc(item.name || item.task || item.id) + '</strong>' +
+      '<div class="form-hint">' + esc(item.task || '') + '</div></div><span class="monitor-status monitor-status-' + esc(status) + '">' + esc(_monitorStatusLabel(status)) + '</span></div>' +
+      '<div class="monitor-meta"><span>' + esc(_('monitor.source')) + ': ' + esc(source) + '</span>' + (item.model ? '<span>' + esc(item.model) + '</span>' : '') +
+      (vendorKey ? '<span>' + esc(_('monitor.vendorKey')) + ': ' + esc(vendorKey) + '</span>' : '') +
+      (progress ? '<span>' + esc(_('monitor.progress')) + ': ' + esc(progress) + '</span>' : '') + (item.updated_at ? '<time>' + esc(item.updated_at) + '</time>' : '') + '</div>' +
+      '<div class="monitor-actions">' + detail + controls + '</div>' + history + '</article>';
+  }).join('');
+}
+
+async function openMonitorAgent(index) {
+  var item = _monitorItems[index];
+  if (!item) return;
+  try {
+    var detail = await api('/api/monitoring/agents/' + encodeURIComponent(item.id));
+    if (detail && detail.error) throw new Error(detail.error);
+    item.events = detail.events || [];
+    item.commands = detail.commands || [];
+    item.controls = detail.controls || [];
+    item.status = detail.status;
+    item.updated_at = detail.updated_at;
+    renderMonitoringCenter();
+  } catch (error) { showToast(error.message || _('monitor.commandFailed'), 'error'); }
+}
+
+async function monitorCommand(index, command) {
+  var item = _monitorItems[index];
+  if (!item) return;
+  if (command === 'end' && item.source === 'external_agent' && !confirm(_('monitor.endConfirm'))) return;
+  var path = item.source === 'external_agent'
+    ? '/api/monitoring/agents/' + encodeURIComponent(item.id) + '/commands'
+    : '/api/monitoring/tasks/' + encodeURIComponent(item.source) + '/' + encodeURIComponent(item.id) + '/commands';
+  try {
+    var result = await api(path, {method:'POST', body:JSON.stringify({command:command})});
+    if (!result || result.error) throw new Error(result && result.error || 'request_failed');
+    showToast(_(item.source === 'external_agent' ? 'monitor.commandSent' : 'monitor.cancelRequested'), 'success');
+    await loadMonitoringCenter();
+  } catch (error) { showToast(_('monitor.commandFailed') + ': ' + (error.message || ''), 'error'); }
+}
+
 // ── View Switching ───────────────────────
 
 function switchView(name, opts) {
   opts = opts || {};
-  var allowed = { dashboard: 1, accounts: 1, vendors: 1, backends: 1, stats: 1, models: 1, quality: 1, routes: 1, health: 1, checkin: 1, archived: 1, diagnostics: 1, settings: 1 };
+  var allowed = { prompts: 1, chat: 1, dashboard: 1, accounts: 1, vendors: 1, backends: 1, stats: 1, models: 1, quality: 1, routes: 1, health: 1, monitoring: 1, checkin: 1, archived: 1, diagnostics: 1, settings: 1 };
   if (!allowed[name]) name = 'dashboard';
 
   document.querySelectorAll('.view').forEach(function(el) { el.classList.remove('active'); });
@@ -2909,8 +3584,11 @@ function switchView(name, opts) {
   if (name === 'stats') loadStats();
   if (name === 'models') loadModelsCatalog();
   if (name === 'quality') loadQualityInspection();
+  if (name === 'chat') loadChat();
+  if (name === 'prompts') loadPrompts();
   if (name === 'routes') loadRoutesPage();
   if (name === 'health') loadHealthMonitor();
+  if (name === 'monitoring') loadMonitoringCenter();
   if (name === 'checkin') loadCheckinPage();
   if (name === 'archived') loadArchivedPage();
   if (name === 'diagnostics') loadDiagnostics();
@@ -2946,14 +3624,15 @@ function getInitialView() {
   var fromStore = '';
   try { fromStore = localStorage.getItem('aiswitch_view') || ''; } catch (e) {}
   var name = fromHash || fromStore || 'dashboard';
-  var allowed = { dashboard: 1, accounts: 1, vendors: 1, backends: 1, stats: 1, models: 1, quality: 1, routes: 1, health: 1, checkin: 1, archived: 1, diagnostics: 1, settings: 1 };
+  var allowed = { prompts: 1, chat: 1, dashboard: 1, accounts: 1, vendors: 1, backends: 1, stats: 1, models: 1, quality: 1, routes: 1, health: 1, monitoring: 1, checkin: 1, archived: 1, diagnostics: 1, settings: 1 };
   return allowed[name] ? name : 'dashboard';
 }
 
 // ── Dashboard ────────────────────────────
 
 async function loadDashboard() {
-  const loaded = await Promise.all([api('/api/vendors'), api('/api/backends')]);
+  const loaded = await Promise.all([api('/api/vendors/summary'), api('/api/backends')]);
+  if (!$('view-dashboard').classList.contains('active')) return;
   const data = loaded[0];
   const backends = loaded[1];
   _allVendorsData = data.vendors || [];
@@ -3372,6 +4051,8 @@ function getBackendIcon(name) {
     'cursor-cli': 'CS',
     'trae-work': 'TW',
     'kimi-code': 'KM',
+    'cherry-studio': 'CH',
+    'cindy': 'CY',
   };
   return icons[name] || 'B';
 }
@@ -3424,6 +4105,11 @@ function getBackendStatusInfo(s, config, supportsByok) {
     badgeClass = 'badge-disabled';
     dotClass = 'dot-off';
     tooltip = _('backends.syncDisabledTip') || 'Sync disabled for this backend';
+  } else if (s && s.provider_import) {
+    status = _('desktopImport.manual');
+    badgeClass = 'badge-readonly';
+    dotClass = running ? 'dot-healthy' : 'dot-off';
+    tooltip = installed ? _('desktopImport.hint') : _('desktopImport.notDetected');
   } else if (!installed) {
     status = _('backends.notInstalled');
     badgeClass = 'badge-off';
@@ -3563,8 +4249,10 @@ var _currentBackendDetail = null;
 var _currentConfigPath = null;
 var _currentBackendData = null;
 var _currentSyncTabActive = false;
+var _syncRenderToken = 0;
 
 async function showBackendDetail(name) {
+  clearDesktopImport();
   _currentBackendDetail = name;
   _currentBackendData = null;
   _currentSyncTabActive = false;
@@ -3587,11 +4275,36 @@ async function showBackendDetail(name) {
   if (s.message) info += ' | ' + s.message;
   var lastLine = formatLastSyncLine(stInfo.lastSync);
   if (lastLine) info += ' | ' + lastLine;
-  if (!stInfo.installed) info += ' | ' + (_('backends.notInstalledTip') || 'Not installed — will not sync');
+  if (!stInfo.installed && !data.supports_provider_import) info += ' | ' + (_('backends.notInstalledTip') || 'Not installed — will not sync');
   $('backendDetailInfo').textContent = info;
 
   var tabs = $('backendConfigTabs');
   tabs.innerHTML = '';
+  var headerBtn = document.createElement('button');
+  headerBtn.className = 'btn btn-sm';
+  headerBtn.textContent = _('headers.tab');
+  headerBtn.onclick = function() {
+    clearDesktopImport();
+    _currentSyncTabActive = false;
+    document.querySelectorAll('#backendConfigTabs .btn').forEach(function(b) { b.className = 'btn btn-sm'; });
+    headerBtn.className = 'btn btn-sm btn-primary';
+    renderBackendHeaders(name);
+  };
+  tabs.appendChild(headerBtn);
+
+  if (data.supports_provider_import) {
+    var importBtn = document.createElement('button');
+    importBtn.className = 'btn btn-sm btn-primary';
+    importBtn.textContent = _('desktopImport.tab');
+    importBtn.onclick = function() {
+      _currentSyncTabActive = false;
+      document.querySelectorAll('#backendConfigTabs .btn').forEach(function(b) { b.className = 'btn btn-sm'; });
+      importBtn.className = 'btn btn-sm btn-primary';
+      renderDesktopProviderImport(name);
+    };
+    tabs.appendChild(importBtn);
+    renderDesktopProviderImport(name);
+  }
 
   // "Sync" tab (only for BYOK-capable backends)
   if (data.supports_byok) {
@@ -3607,7 +4320,7 @@ async function showBackendDetail(name) {
       _currentSyncTabActive = true;
       document.querySelectorAll('#backendConfigTabs .btn').forEach(function(b) { b.className = 'btn btn-sm'; });
       syncBtn.className = 'btn btn-sm btn-primary';
-      renderSyncConfig(name, data);
+       renderSyncConfig(name, _currentBackendData || data);
     };
     tabs.appendChild(syncBtn);
   }
@@ -3648,8 +4361,12 @@ async function showBackendDetail(name) {
 }
 
 async function renderSyncConfig(name, data) {
+  var renderToken = ++_syncRenderToken;
   _currentConfigPath = null;
   $('backendSaveConfigBtn').style.display = 'none';
+  // Clear the previous form before the async gateway choices request so stale
+  // controls cannot receive input while the refreshed form is being built.
+  $('backendConfigPane').innerHTML = '<p style="color:var(--text3);padding:20px">' + esc(_('common.loading') || 'Loading...') + '</p>';
   var config = data.config || {};
   var disabled = config.disabled || false;
   var syncVendors = config.sync_vendors;
@@ -3657,7 +4374,7 @@ async function renderSyncConfig(name, data) {
 
   var provs = _knownProviders;
   if (!provs || provs.length === 0) {
-    // Fallback: list from the data we know
+  // Fallback: list from the data we know
     provs = [
       "openai","anthropic","google","deepseek","openrouter","groq",
       "together","xai","perplexity","mistral","cohere","moonshot","zai",
@@ -3675,6 +4392,36 @@ async function renderSyncConfig(name, data) {
   html += '</label>';
 
   // Sync mode
+  var gateway = await api('/api/backends/' + encodeURIComponent(name) + '/gateway-sync');
+  if (renderToken !== _syncRenderToken || !_currentSyncTabActive || _currentBackendDetail !== name) return;
+  var gatewayConfig = config.gateway_sync || {mode:'direct'};
+  html += '<label class="form-label">' + esc(_('backends.gatewaySource')) + '</label>';
+  html += '<select id="gatewaySyncMode" onchange="toggleGatewaySync()"><option value="direct">' + esc(_('backends.gatewayDirect')) + '</option>';
+   var modelTarget = gatewayConfig.model_target || {};
+   if (gateway.supported) {
+     html += '<option value="gateway" ' + (gatewayConfig.mode === 'gateway' && !gatewayConfig.model_target ? 'selected' : '') + '>' + esc(_('backends.gatewayMode')) + '</option>';
+     html += '<option value="model" ' + (gatewayConfig.model_target ? 'selected' : '') + '>' + esc(_('backends.gatewaySingleModel')) + '</option>';
+   }
+  html += '</select><p class="form-hint">' + esc(_(gateway.supported ? 'backends.gatewayHint' : 'backends.gatewayUnsupported')) + '</p>';
+  html += '<div id="gatewaySyncFields" ' + (gatewayConfig.mode === 'gateway' ? '' : 'hidden') + '>';
+  if (name === 'antigravity') html += '<p class="form-hint">' + esc(_('backends.gatewayAntigravity')) + '</p>';
+   html += '<label class="form-label">' + esc(_('backends.gatewayOrigin')) + '</label><input id="gatewaySyncOrigin" type="url" value="' + esc(gatewayConfig.base_url || 'http://127.0.0.1:8787') + '">';
+   html += '<div id="gatewayGroupFields" ' + (gatewayConfig.model_target ? 'hidden' : '') + '>';
+  (gateway.choices || []).forEach(function(group) {
+     html += '<label style="display:block;margin:8px 0"><input type="checkbox" class="gateway-group-cb" value="' + esc(group.id) + '" ' + ((gatewayConfig.group_ids || []).includes(group.id) ? 'checked' : '') + '> ' + esc(group.name + (group.client_model && group.client_model !== group.name ? ' → ' + group.client_model : '') + ' · ' + group.protocol + ' · ' + group.downstream_name) + '</label>';
+  });
+  html += '<label class="form-label">' + esc(_('backends.gatewayDefault')) + '</label><select id="gatewaySyncDefault">';
+  (gateway.choices || []).forEach(function(group) {
+     html += '<option value="' + esc(group.id) + '" ' + (gatewayConfig.default_group_id === group.id ? 'selected' : '') + '>' + esc(group.name + (group.client_model && group.client_model !== group.name ? ' → ' + group.client_model : '') + ' · ' + group.downstream_name) + '</option>';
+  });
+   html += '</select></div><div id="gatewayModelFields" ' + (gatewayConfig.model_target ? '' : 'hidden') + '>';
+   html += '<label class="form-label" for="gatewayModelOwner">' + esc(_('backends.gatewayModelKey')) + '</label><select id="gatewayModelOwner" onchange="resetGatewayModel()"><option value=""></option>';
+   (gateway.model_owners || []).forEach(function(k) { html += '<option value="' + esc(k.id) + '" ' + (modelTarget.downstream_id === k.id ? 'selected' : '') + '>' + esc(k.name + ' · ' + k.id) + '</option>'; });
+   html += '</select><label class="form-label" for="gatewayModelId">Model ID</label><input id="gatewayModelId" list="gatewayModelHints" maxlength="200" autocomplete="off" onfocus="suggestGatewayModels()" oninput="suggestGatewayModels()" value="' + esc(modelTarget.model || '') + '"><datalist id="gatewayModelHints"></datalist>';
+   html += '<label class="form-label" for="gatewayModelProtocol">' + esc(_('backends.gatewayModelProtocol')) + '</label><select id="gatewayModelProtocol">';
+   (gateway.model_protocols || []).forEach(function(p) { html += '<option ' + (modelTarget.protocol === p ? 'selected' : '') + '>' + esc(p) + '</option>'; });
+   html += '</select></div><button class="btn" onclick="previewGatewaySync(\'' + esc(name) + '\')">' + esc(_('backends.gatewayPreview')) + '</button><pre id="gatewaySyncPreview" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></div>';
+  html += '<div id="directSyncFields" ' + (gatewayConfig.mode === 'gateway' ? 'hidden' : '') + '>';
   html += '<div style="margin-bottom:12px;font-weight:600">' + _('backends.syncMode') + ':</div>';
   html += '<label style="display:block;margin-bottom:8px;cursor:pointer">';
   html += '<input type="radio" name="syncMode" value="all" ' + (isAll ? 'checked' : '') + ' onchange="toggleSyncVendorList()"> ';
@@ -3700,12 +4447,65 @@ async function renderSyncConfig(name, data) {
   });
   html += '</div>';
 
+  html += '</div>';
   html += '<div style="margin-top:16px">';
   html += '<button class="btn btn-primary" onclick="saveSyncConfig(\'' + esc(name) + '\')">' + _('modal.save') + '</button>';
   html += '</div>';
   html += '</div>';
 
   $('backendConfigPane').innerHTML = html;
+}
+
+function toggleGatewaySync() {
+  var mode = $('gatewaySyncMode').value;
+  var enabled = mode !== 'direct';
+  $('gatewaySyncFields').hidden = !enabled;
+  $('directSyncFields').hidden = enabled;
+  $('gatewayGroupFields').hidden = mode !== 'gateway';
+  $('gatewayModelFields').hidden = mode !== 'model';
+  $('gatewaySyncPreview').textContent = '';
+}
+
+function resetGatewayModel() {
+  $('gatewayModelId').value = '';
+  $('gatewaySyncPreview').textContent = '';
+  suggestGatewayModels();
+}
+
+var _modelHintTimer;
+function suggestGatewayModels() {
+  clearTimeout(_modelHintTimer);
+  var list = $('gatewayModelHints'), owner = $('gatewayModelOwner').value, query = $('gatewayModelId').value;
+  list.replaceChildren();
+  if (!owner) return;
+  var url = '/api/backends/' + encodeURIComponent(_currentBackendDetail) + '/gateway-sync?model_owner=' + encodeURIComponent(owner) + '&q=' + encodeURIComponent(query);
+  _modelHintTimer = setTimeout(async function() {
+    var res = await api(url);
+    if (!list.isConnected || $('gatewayModelOwner').value !== owner || $('gatewayModelId').value !== query) return;
+    list.replaceChildren(...(res.models || []).map(m => new Option(m, m)));
+  }, 150);
+}
+
+function gatewaySyncForm() {
+  if ($('gatewaySyncMode').value === 'model') return {mode:'gateway', base_url:$('gatewaySyncOrigin').value,
+    model_target:{downstream_id:$('gatewayModelOwner').value, protocol:$('gatewayModelProtocol').value, model:$('gatewayModelId').value.trim()}};
+  return {mode:$('gatewaySyncMode').value, base_url:$('gatewaySyncOrigin').value,
+    group_ids:Array.from(document.querySelectorAll('.gateway-group-cb:checked')).map(function(cb) { return cb.value; }),
+    default_group_id:$('gatewaySyncDefault').value};
+}
+
+async function previewGatewaySync(name) {
+  var result = await api('/api/backends/' + encodeURIComponent(name) + '/gateway-sync', {method:'POST', body:JSON.stringify(gatewaySyncForm())});
+  if (result.error || !result.valid) {
+    $('gatewaySyncPreview').textContent = result.error || _('backends.gatewayUnavailable');
+    return;
+  }
+  var lines = [_(result.installed ? 'backends.gatewayReady' : 'backends.gatewayNotInstalled')];
+  (result.groups || []).forEach(function(group) {
+     lines.push('', group.name + (group.client_model && group.client_model !== group.name ? ' → ' + group.client_model : '') + (group.id === result.default_group_id ? ' · ' + _('backends.gatewayDefault') : ''),
+      group.protocol, group.base_url, group.downstream_name + ' · ' + group.credential_ref);
+  });
+  $('gatewaySyncPreview').textContent = lines.join('\n');
 }
 
 function toggleSyncVendorList() {
@@ -3726,7 +4526,7 @@ async function saveSyncConfig(name) {
   }
   var res = await api('/api/backends/' + name + '/sync-config', {
     method: 'PUT',
-    body: JSON.stringify({disabled: disabled, sync_vendors: syncVendors}),
+    body: JSON.stringify({disabled: disabled, sync_vendors: syncVendors, gateway_sync: gatewaySyncForm()}),
   });
   if (res.error) { showToast(res.error, 'error'); return; }
   showToast(_('toast.saved'), 'success');
@@ -3899,6 +4699,8 @@ async function saveBackendConfig() {
 }
 
 function closeBackendDetail() {
+  clearDesktopImport();
+  if (_currentBackendData && _currentBackendData.supports_provider_import) $('backendConfigPane').innerHTML = '';
   $('backendDetailModal').classList.remove('open');
   _currentBackendDetail = null;
   _currentConfigPath = null;
@@ -3991,7 +4793,16 @@ async function applyReadOnlyUI() {
   banner.style.display = _readOnlyMode ? 'block' : 'none';
 }
 
-function onGlobalKeySearch() {
+var _keyIndexRequest = null;
+function getKeyIndex() {
+  if (!_keyIndexRequest) _keyIndexRequest = api('/api/vendors').then(function(data) {
+    if (!data.vendors) { _keyIndexRequest = null; throw new Error(data.error || 'Key index unavailable'); }
+    return data.vendors;
+  });
+  return _keyIndexRequest;
+}
+
+async function onGlobalKeySearch() {
   var box = $('globalKeyHits');
   var inp = $('globalKeySearch');
   if (!box || !inp) return;
@@ -4002,7 +4813,10 @@ function onGlobalKeySearch() {
     return;
   }
   var hits = [];
-  (_allVendorsData || []).forEach(function(v) {
+  var index;
+  try { index = await getKeyIndex(); } catch (err) { showToast(err.message, 'error'); return; }
+  if (inp.value.trim().toLowerCase() !== q) return;
+  index.forEach(function(v) {
     (v.keys || []).forEach(function(k) {
       var name = (k.name || '').toLowerCase();
       var key = (k.api_key || '').toLowerCase();
@@ -4036,11 +4850,12 @@ function onGlobalKeySearch() {
 /** Aggregate vendor status from per-key health cache. */
 function _keyHasUsableModel(vendor, k) {
   /** One key is usable if: key-level healthy, OR any model_health ok, OR enabled inventory exists after check. */
+  if (k && typeof k.usable === 'boolean') return k.usable;
   if (!k || !k.api_key) return false;
   var h = _allHealthData[(vendor && vendor.id) + ':' + k.id] || {};
   if (h.healthy === true) return true;
   var mh = k.model_health || {};
-  var disabled = new Set(k.disabled_models || []);
+  var disabled = new Set(k.skip_health_monitoring ? [] : (k.disabled_models || []));
   var hasOkModel = false;
   Object.keys(mh).forEach(function(mid) {
     if (disabled.has(mid)) return;
@@ -4233,7 +5048,9 @@ function setPendingFocusVendor(id) {
 }
 
 function sortVendorsByHealth(vendors) {
-  var pinId = _pendingFocusVendorId || (selectedVendorId != null ? String(selectedVendorId) : '');
+  var pinId = _pendingFocusVendorId;
+  var favorites = new Set(getFavoriteVendors());
+  var statuses = new Map((vendors || []).map(v => [v, getVendorHealthStatus(v)]));
   return (vendors || []).slice().sort(function(a, b) {
     // Pin focused/imported vendor to top so it is always visible after import
     if (pinId) {
@@ -4241,11 +5058,11 @@ function sortVendorsByHealth(vendors) {
       var pb = String(b.id) === pinId ? 0 : 1;
       if (pa !== pb) return pa - pb;
     }
-    var fa = isFavoriteVendor(a.id) ? 0 : 1;
-    var fb = isFavoriteVendor(b.id) ? 0 : 1;
+    var fa = favorites.has(String(a.id)) ? 0 : 1;
+    var fb = favorites.has(String(b.id)) ? 0 : 1;
     if (fa !== fb) return fa - fb;
-    var sa = getVendorHealthStatus(a);
-    var sb = getVendorHealthStatus(b);
+    var sa = statuses.get(a);
+    var sb = statuses.get(b);
     var ra = vendorStatusRank(sa.status);
     var rb = vendorStatusRank(sb.status);
     if (ra !== rb) return ra - rb;
@@ -4257,9 +5074,7 @@ function sortVendorsByHealth(vendors) {
 function renderVendorList() {
   var list = $('vendorList');
   if (!list) return;
-  var prevHtml = list.innerHTML;
-  list.innerHTML = '';
-  try {
+  list.replaceChildren();
 
   var hideFailed = getHideFailedVendors();
   var hideEl = $('hideFailedVendors');
@@ -4308,7 +5123,14 @@ function renderVendorList() {
     list.appendChild(empty);
   }
 
-  visible.forEach(function(v) {
+  pagerRegister('vendors', renderVendorList);
+  pagerSignature('vendors', JSON.stringify([q, tagF, hideFailed]));
+  if (_pendingFocusVendorId) pagerState('vendors').page = 0;
+  var page = pagerSlice('vendors', visible);
+  $('vendorPager').innerHTML = pagerHtml('vendors', page);
+  $('vendorPager').hidden = page.pages <= 1;
+  var fragment = document.createDocumentFragment();
+  page.rows.forEach(function(v) {
     var st = getVendorHealthStatus(v);
     var div = document.createElement('div');
     div.className = 'vendor-item vendor-status-' + st.status + (String(v.id) === String(selectedVendorId) ? ' selected' : '');
@@ -4347,15 +5169,12 @@ function renderVendorList() {
       tagsHtml +
       (meta ? '<div class="vendor-item-meta">' + esc(meta) + (reasonLine ? ' · ' + esc(reasonLine) : '') + '</div>' : (reasonLine ? '<div class="vendor-item-meta">' + esc(reasonLine) + '</div>' : ''));
     div.onclick = function() { selectVendor(v.id); };
-    list.appendChild(div);
+    fragment.appendChild(div);
   });
+  list.appendChild(fragment);
 
   // Keep data order for other logic, but preferred selection uses sorted healthy-first list
   _sortedVendorsForSelect = visible;
-  } catch (e) {
-    list.innerHTML = prevHtml;
-    _sortedVendorsForSelect = [];
-  }
 }
 
 var _sortedVendorsForSelect = [];
@@ -4369,7 +5188,8 @@ async function loadVendors(opts) {
   var preferId = _pendingFocusVendorId || '';
   var loadToken = (_loadVendorsToken = (_loadVendorsToken || 0) + 1);
   refreshUndoImportBtn();
-  const data = await api('/api/vendors');
+  _keyIndexRequest = null;
+  const data = await api('/api/vendors/summary');
   if (loadToken !== _loadVendorsToken) return;
   if (data.error) {
     showToast(data.error, 'error');
@@ -4397,8 +5217,7 @@ async function loadVendors(opts) {
     var exists = _allVendorsData.some(function(v) { return String(v.id) === targetId; });
     var visible = (_sortedVendorsForSelect || []).some(function(v) { return String(v.id) === targetId; });
     if (exists) {
-      // Apply selection using already-fetched data (avoid second /api/vendors race)
-      await selectVendor(targetId, { vendorsData: data, fromFocus: !!preferId });
+      await selectVendor(targetId, { fromFocus: !!preferId });
       if (loadToken !== _loadVendorsToken) return;
       if (preferId) {
         scrollVendorIntoView(targetId);
@@ -4410,11 +5229,11 @@ async function loadVendors(opts) {
     } else {
       selectedVendorId = null;
       _pendingFocusVendorId = '';
-      if (_sortedVendorsForSelect.length) await selectVendor(String(_sortedVendorsForSelect[0].id), { vendorsData: data });
+      if (_sortedVendorsForSelect.length) await selectVendor(String(_sortedVendorsForSelect[0].id));
       else showEmptyState();
     }
   } else if (_sortedVendorsForSelect.length > 0) {
-    await selectVendor(String(_sortedVendorsForSelect[0].id), { vendorsData: data });
+    await selectVendor(String(_sortedVendorsForSelect[0].id));
   } else if (_allVendorsData.length > 0) {
     showEmptyState();
   } else {
@@ -4426,6 +5245,7 @@ async function loadVendors(opts) {
 }
 
 var _loadVendorsToken = 0;
+var _selectVendorVersion = 0;
 
 function scrollVendorIntoView(id) {
   try {
@@ -4528,6 +5348,8 @@ async function selectVendor(id, opts) {
   opts = opts || {};
   id = String(id == null ? '' : id);
   if (!id) return;
+  var sameVendor = _currentVendor && String(_currentVendor.id) === id;
+  if (!sameVendor) { _currentVendor=null; _allKeysData=[]; showEmptyState(); }
   selectedVendorId = id;
   // Manual click clears sticky import focus
   if (!opts.fromFocus) _pendingFocusVendorId = '';
@@ -4536,15 +5358,13 @@ async function selectVendor(id, opts) {
   var sel = document.querySelector('.vendor-item[data-vendor-id="' + id + '"]');
   if (sel) sel.classList.add('selected');
 
-  var data = opts.vendorsData;
-  if (!data || !data.vendors) {
-    data = await api('/api/vendors');
-    if (data.error) return;
-  }
-  if (data.vendors) _allVendorsData = data.vendors;
-  if (data.health) _allHealthData = data.health;
-  const v = (_allVendorsData || []).find(function(x) { return String(x.id) === id; });
-  if (!v) return;
+  var version = ++_selectVendorVersion;
+  var data = await api('/api/vendors/' + encodeURIComponent(id) + '/detail');
+  if (version !== _selectVendorVersion || selectedVendorId !== id) return;
+  const v = data.vendor;
+  if (!v) { _currentVendor=null; _allKeysData=[]; showEmptyState(); showToast(data.error || 'Vendor unavailable', 'error'); return; }
+  (v.keys || []).forEach(k => { delete _allHealthData[id + ':' + k.id]; });
+  Object.assign(_allHealthData, data.health || {});
 
   _currentVendor = v;
   _allKeysData = v.keys || [];
@@ -4565,11 +5385,15 @@ async function selectVendor(id, opts) {
   $('deleteVendorBtn').style.display = 'inline-block';
   $('noVendorSelected').style.display = 'none';
   $('keyTableContainer').style.display = 'block';
-  $('keySearch').value = '';
-  $('keyFilter').value = 'all';
+  var checkedKeys = sameVendor ? new Set(Array.from(document.querySelectorAll('.key-check:checked'), el => el.value)) : new Set();
+  if (!sameVendor) { $('keySearch').value = ''; $('keyFilter').value = 'all'; }
   $('selectAllCheck').checked = false;
   $('batchActions').style.display = 'none';
   filterKeys();
+  if (checkedKeys.size) {
+    document.querySelectorAll('.key-check').forEach(el => { el.checked = checkedKeys.has(el.value); });
+    onCheckChange();
+  }
   refreshKeyBalances();
 }
 
@@ -4642,7 +5466,7 @@ function filterKeys() {
     const latency = h.latency_ms ? fmtLatency(h.latency_ms) : '-';
     const models = k.models && k.models.length ? k.models : (h.models || []);
     const modelCount = models.length;
-    const disabledModels = k.disabled_models || [];
+    const disabledModels = k.skip_health_monitoring ? [] : (k.disabled_models || []);
     const enabledCount = models.filter(function(m) {
       var mid = typeof m === 'string' ? m : (m.id || m.name || '');
       return disabledModels.indexOf(mid) === -1;
@@ -4671,6 +5495,9 @@ function filterKeys() {
     var checkBadge = checkModel
       ? ' <span class="badge" style="background:var(--primary-dim);color:var(--primary)" title="' + esc((_('keyModal.checkModel') || 'Check model') + ': ' + checkModel) + '">🔍 ' + esc(checkModel.length > 18 ? checkModel.slice(0, 18) + '…' : checkModel) + '</span>'
       : '';
+    var skipBadge = k.skip_health_monitoring
+      ? ' <span class="badge badge-ok" title="' + esc(_('keyModal.skipHealthHint') || 'Excluded from global health monitoring') + '">⏭ ' + esc(_('badge.skipHealth') || 'No health check') + '</span>'
+      : '';
     var promoteBtn = role !== 'primary'
       ? '<button onclick="promoteKey(\'' + _currentVendor.id + '\',\'' + k.id + '\');event.stopPropagation()">' + esc(_('action.promote') || 'Promote') + '</button>'
       : '';
@@ -4678,7 +5505,7 @@ function filterKeys() {
     var moreId = 'more-' + k.id;
     tr.innerHTML = [
       '<td class="col-check"><input type="checkbox" class="key-check" value="' + k.id + '" onchange="onCheckChange()"></td>',
-      '<td><span class="key-name">' + esc(k.name) + '</span>' + roleBadge + checkBadge + (enabled ? '' : ' <span class="badge disabled-badge">' + _('badge.disabled') + '</span>') + '</td>',
+      '<td><span class="key-name">' + esc(k.name) + '</span>' + roleBadge + checkBadge + skipBadge + (enabled ? '' : ' <span class="badge disabled-badge">' + _('badge.disabled') + '</span>') + '</td>',
       '<td class="key-cell"><code>' + esc(k.api_key.slice(0,8)) + '...' + esc(k.api_key.slice(-4)) + '</code> <button class="btn-icon" onclick="copyText(\'' + esc(k.api_key) + '\')" title="' + esc(_('common.copy') || 'Copy') + '"><svg width="12" height="12"><use href="#ico-copy"/></svg></button></td>',
       '<td class="status-cell" title="' + esc(rawTitle || fullStatus) + '"><div class="status-inner">'
         + '<span class="dot ' + statusClass + '"></span>'
@@ -5012,49 +5839,44 @@ function _showCostTable(vendorName, keyName, title, html) {
 function showCheckinHistory(vendorId) {
   var v = (_checkinVendors || []).find(function(x) { return String(x.id) === String(vendorId); });
   if (!v) return;
-  var log = v.checkin_log || {};
   var info = _checkinData[String(vendorId)] || {};
   var qpu = (info.balance && info.balance.raw && info.balance.raw.quota_per_unit) || 0;
 
-  // Merge: the site's own records (authoritative) + our local log
-  var byDate = {};
-  (info.siteRecords || []).forEach(function(r) {
-    if (r && r.date) byDate[r.date] = {status: 'success', reward: r.reward, error: '', ts: '', _site: true};
-  });
-  Object.keys(log).forEach(function(d) {
-    var r = log[d] || {};
-    if (!byDate[d]) byDate[d] = r;
-    else if (byDate[d].reward == null) byDate[d].reward = r.reward;
-  });
-  var dates = Object.keys(byDate).sort().reverse();
-  if (!dates.length) { showToast(_('checkin.noHistory') || 'No check-in records yet', 'info'); return; }
+  var records = checkinHistoryRows(v);
+  if (!records.length) { showToast(_('checkin.noHistory') || 'No check-in records yet', 'info'); return; }
 
   var html = '<table class="cost-table" style="width:100%;border-collapse:collapse">';
   html += '<thead><tr>'
     + '<th>' + esc(_('checkin.hDate') || 'Date') + '</th>'
+    + '<th>' + esc(_('checkin.hAccount')) + '</th>'
+    + '<th>' + esc(_('checkin.hMethod')) + '</th>'
     + '<th>' + esc(_('checkin.hStatus') || 'Result') + '</th>'
     + '<th style="text-align:right">' + esc(_('checkin.hReward') || 'Reward') + '</th>'
     + '<th>' + esc(_('checkin.hReason') || 'Detail') + '</th>'
     + '</tr></thead><tbody>';
-  dates.forEach(function(d) {
-    var r = byDate[d] || {};
+  records.forEach(function(r) {
+    var d = r.date;
     var st = r.status || '';
     var badge, label;
     if (st === 'success') { badge = 'badge-ok'; label = _('checkin.hSuccess') || 'Success'; }
     else if (st === 'done') { badge = 'badge-ok'; label = _('checkin.hDone') || 'Already signed'; }
     else if (st === 'failed') { badge = 'badge-fail'; label = _('checkin.hFailed') || 'Failed'; }
+    else if (['unverified', 'cancelled', 'interrupted'].includes(st)) { badge = 'badge-warn'; label = _('checkin.browser.' + st); }
     else if (st === 'no_token') { badge = 'badge-muted'; label = _('checkin.noToken') || 'No token'; }
     else { badge = 'badge-muted'; label = _('checkin.hUnsupported') || 'Not supported'; }
     var reward = '\u2014';
     if (r.reward != null && r.reward > 0) {
       reward = (qpu > 0) ? ('+' + formatCurrency(r.reward / qpu, 'USD')) : ('+' + formatAmount(r.reward) + ' quota');
     }
-    var reason = r.error || (r.ts ? _fmtTs(r.ts) : (r._site ? (_('checkin.fromSite') || 'from site') : ''));
+    var reason = checkinHistoryReason(r);
+    var method = ['api', 'browser', 'browser_script'].includes(r.method) ? r.method : 'unknown';
     html += '<tr>'
       + '<td>' + esc(d) + '</td>'
+      + '<td>' + esc(r.account || '') + '</td>'
+      + '<td>' + esc(_('checkin.method.' + method)) + (r._site ? '<div class="form-hint">' + esc(_('checkin.fromSite')) + '</div>' : '') + '</td>'
       + '<td><span class="badge ' + badge + '">' + esc(label) + '</span></td>'
       + '<td style="text-align:right;font-family:var(--mono)">' + esc(reward) + '</td>'
-      + '<td style="max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(r.error || '') + '">' + esc(reason ? reason.slice(0, 90) : '\u2014') + '</td>'
+      + '<td style="max-width:320px;white-space:normal;overflow-wrap:anywhere" title="' + esc(r.error || '') + '">' + esc(reason || '\u2014') + '</td>'
       + '</tr>';
   });
   html += '</tbody></table>';
@@ -5130,8 +5952,8 @@ function onProviderSelectChange() {
 }
 
 // ── Vendor custom request headers ────────────────────────────
-function addVendorHeaderRow(name, value) {
-  var wrap = $('vendorHeaderRows');
+function addVendorHeaderRow(name, value, target) {
+  var wrap = $(target || 'vendorHeaderRows');
   if (!wrap) return;
   var row = document.createElement('div');
   row.className = 'header-row';
@@ -5167,18 +5989,155 @@ function renderVendorHeaderRows(headers) {
   });
 }
 
-function collectVendorHeaders() {
-  var wrap = $('vendorHeaderRows');
+function collectVendorHeaders(target) {
+  var wrap = $(target || 'vendorHeaderRows');
   var out = {};
+  var seen = new Set();
   if (!wrap) return out;
   Array.prototype.forEach.call(wrap.querySelectorAll('.header-row'), function(row) {
     var n = row.querySelector('.header-name');
     var v = row.querySelector('.header-value');
     var name = n ? n.value.trim() : '';
-    if (!name) return;
-    out[name] = v ? v.value.trim() : '';
+    var value = v ? v.value.trim() : '';
+    if (!name && !value) return;
+    if (!name || !value) throw new Error(_('headers.valueRequired'));
+    if (seen.has(name.toLowerCase())) throw new Error(_('headers.duplicate'));
+    seen.add(name.toLowerCase());
+    out[name] = value;
   });
   return out;
+}
+
+async function renderBackendHeaders(name) {
+  _currentConfigPath = null;
+  $('backendSaveConfigBtn').style.display = 'none';
+  const pane = $('backendConfigPane');
+  pane.textContent = _('common.loading');
+  try {
+    const profile = await api('/api/backends/' + encodeURIComponent(name) + '/request-headers');
+    if (profile.error) throw new Error(profile.error);
+    if (_currentBackendDetail !== name) return;
+    pane.innerHTML = '';
+    const hint = document.createElement('p');
+    hint.className = 'form-hint';
+    hint.textContent = _('headers.templateHint');
+    pane.appendChild(hint);
+    const scope = document.createElement('p');
+    scope.className = 'form-hint';
+    scope.textContent = profile.scope + ' (' + profile.reviewed_at + ')';
+    if (profile.version) scope.textContent += ' · ' + _(profile.version_source === 'installed' ? 'headers.installedVersion' : 'headers.releaseVersion') + ': ' + profile.version;
+    pane.appendChild(scope);
+    const rows = document.createElement('div');
+    rows.id = 'backendHeaderRows';
+    pane.appendChild(rows);
+    function renderRows(headers) {
+      rows.innerHTML = '';
+      Object.keys(headers).forEach(function(key) { addVendorHeaderRow(key, headers[key], 'backendHeaderRows'); });
+    }
+    renderRows(profile.headers || {});
+    const actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;gap:8px;margin:12px 0;flex-wrap:wrap';
+    function button(label, action) {
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'btn btn-sm';
+      btn.textContent = label; btn.onclick = action; actions.appendChild(btn);
+      return btn;
+    }
+    button(_('vendorModal.headersAdd'), function() { addVendorHeaderRow('', '', 'backendHeaderRows'); });
+    button(_('headers.restore'), function() { renderRows(profile.defaults || {}); });
+    const save = button(_('modal.save'), async function() {
+      save.disabled = true;
+      try {
+        const result = await api('/api/backends/' + encodeURIComponent(name) + '/request-headers', {
+          method: 'PUT', body: JSON.stringify({headers: collectVendorHeaders('backendHeaderRows')})
+        });
+        if (result.error) throw new Error(result.error);
+        showToast(_('headers.saved'), 'success');
+      } catch (err) { showToast(String(err.message || err), 'error'); }
+      finally { save.disabled = false; }
+    });
+    pane.appendChild(actions);
+    const referenceTitle = document.createElement('p');
+    referenceTitle.className = 'form-hint';
+    referenceTitle.textContent = _('headers.referenceHint');
+    pane.appendChild(referenceTitle);
+    Object.entries(profile.reference || {}).forEach(function(entry) {
+      const line = document.createElement('p');
+      line.className = 'form-hint'; line.textContent = entry[0] + ': ' + entry[1];
+      if (!entry[0].includes('*')) {
+        const add = document.createElement('button');
+        add.type = 'button'; add.className = 'btn btn-sm';
+        add.textContent = _('vendorModal.headersAdd');
+        add.onclick = function() {
+          const defaultValue = (profile.defaults || {})[entry[0]] || '';
+          const value = prompt(entry[0] + '\n' + entry[1] + '\n' + _('headers.enterValue'), defaultValue);
+          if (value === null) return;
+          if (!value.trim()) { showToast(_('headers.valueRequired'), 'error'); return; }
+          const existing = Array.from(rows.querySelectorAll('.header-row')).find(function(row) {
+            return row.querySelector('.header-name').value.trim().toLowerCase() === entry[0].toLowerCase();
+          });
+          if (existing) existing.querySelector('.header-value').value = value.trim();
+          else addVendorHeaderRow(entry[0], value.trim(), 'backendHeaderRows');
+        };
+        line.appendChild(add);
+      }
+      pane.appendChild(line);
+    });
+    (profile.sources || []).forEach(function(url) {
+      const line = document.createElement('p');
+      const link = document.createElement('a');
+      link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      link.textContent = url; link.style.overflowWrap = 'anywhere';
+      line.appendChild(link); pane.appendChild(line);
+    });
+  } catch (err) { pane.textContent = String(err.message || err); }
+}
+
+var _vendorHeaderProfiles = [];
+async function showVendorEngineHeaders() {
+  try {
+    const result = await api('/api/backend-header-profiles');
+    if (result.error) throw new Error(result.error);
+    _vendorHeaderProfiles = result.profiles || [];
+    const select = $('vendorEngineHeaderSelect');
+    select.innerHTML = '';
+    _vendorHeaderProfiles.forEach(function(profile) {
+      const option = document.createElement('option');
+      option.value = profile.name;
+      option.textContent = profile.display_name + ' (' + Object.keys(profile.headers).length + ')';
+      select.appendChild(option);
+    });
+    $('vendorEngineHeaders').style.display = '';
+    previewVendorEngineHeaders();
+  } catch (err) { showToast(String(err.message || err), 'error'); }
+}
+
+function previewVendorEngineHeaders() {
+  const profile = _vendorHeaderProfiles.find(function(p) { return p.name === $('vendorEngineHeaderSelect').value; });
+  $('vendorEngineHeaderPreview').textContent = profile
+    ? profile.scope + '\n' + (Object.entries(profile.headers).map(function(e) { return e[0] + ': ' + e[1]; }).join('\n') || _('headers.empty'))
+    : '';
+}
+
+function mergeHeaderMaps(current, incoming, overwrite) {
+  const merged = Object.assign({}, current);
+  const names = new Map(Object.keys(merged).map(function(k) { return [k.toLowerCase(), k]; }));
+  Object.keys(incoming).forEach(function(name) {
+    const old = names.get(name.toLowerCase());
+    if (old && !overwrite) return;
+    if (old) delete merged[old];
+    merged[name] = incoming[name]; names.set(name.toLowerCase(), name);
+  });
+  return merged;
+}
+
+function importVendorEngineHeaders() {
+  const profile = _vendorHeaderProfiles.find(function(p) { return p.name === $('vendorEngineHeaderSelect').value; });
+  if (!profile || !Object.keys(profile.headers).length) { showToast(_('headers.empty'), 'info'); return; }
+  try {
+    renderVendorHeaderRows(mergeHeaderMaps(collectVendorHeaders(), profile.headers, $('vendorEngineHeaderOverwrite').checked));
+    showToast(_('headers.imported'), 'success');
+  } catch (err) { showToast(String(err.message || err), 'error'); }
 }
 
 function importVendorHeadersJson() {
@@ -5206,6 +6165,8 @@ function importVendorHeadersJson() {
 }
 
 async function showAddVendorModal() {
+  $('vendorEngineHeaders').style.display = 'none';
+  $('vendorEngineHeaderOverwrite').checked = false;
   $('vendorModalTitle').textContent = _('vendorModal.addTitle');
   $('editVendorId').value = '';
   $('vendorName').value = '';
@@ -5220,6 +6181,8 @@ async function showAddVendorModal() {
   $('proxyTargetGroup').style.display = 'none';
   if ($('vendorTags')) $('vendorTags').value = '';
   if ($('vendorCheckinUrl')) $('vendorCheckinUrl').value = '';
+  if ($('vendorBrowserCheckinEnabled')) $('vendorBrowserCheckinEnabled').checked = true;
+  if ($('vendorBrowserCheckinScript')) $('vendorBrowserCheckinScript').value = '';
   if ($('vendorAccessUserId')) $('vendorAccessUserId').value = '';
   renderVendorHeaderRows({});
   if ($('vendorTypeSelect')) $('vendorTypeSelect').value = 'public';
@@ -5228,9 +6191,11 @@ async function showAddVendorModal() {
   $('vendorModal').classList.add('open');
 }
 
-async function editVendor() {
-  if (!_currentVendor) return;
-  const v = _currentVendor;
+async function editVendor(vendorOverride) {
+  $('vendorEngineHeaders').style.display = 'none';
+  $('vendorEngineHeaderOverwrite').checked = false;
+  const v = vendorOverride || _currentVendor;
+  if (!v) return;
   $('vendorModalTitle').textContent = _('vendorModal.editTitle');
   $('editVendorId').value = v.id;
   $('vendorName').value = v.name;
@@ -5254,21 +6219,34 @@ async function editVendor() {
   $('proxyTargetGroup').style.display = v.proxy_target ? '' : 'none';
   if ($('vendorTags')) $('vendorTags').value = formatTags(v.tags || []);
   if ($('vendorCheckinUrl')) $('vendorCheckinUrl').value = v.checkin_url || '';
+  if ($('vendorBrowserCheckinEnabled')) $('vendorBrowserCheckinEnabled').checked = v.browser_checkin_enabled !== false;
+  if ($('vendorBrowserCheckinScript')) $('vendorBrowserCheckinScript').value = v.browser_checkin_script || '';
   if ($('vendorAccessUserId')) $('vendorAccessUserId').value = v.access_token_user_id || '';
   renderVendorHeaderRows(v.headers || {});
   if ($('vendorTypeSelect')) $('vendorTypeSelect').value = v.vtype || 'public';
   if ($('vendorStatus')) $('vendorStatus').value = v.status || 'normal';
-  await loadProviderSelect();
-  const match = _knownProviders.find(function(x) { return x.id === v.provider; });
-  if (match) {
-    $('vendorProviderSelect').value = v.provider;
-    $('vendorProvider').style.display = 'none';
-  } else {
-    $('vendorProviderSelect').value = '__custom__';
-    $('vendorProvider').style.display = '';
-    $('vendorProvider').value = v.provider;
-  }
   $('vendorModal').classList.add('open');
+  // Provider metadata is independent of vendor edit fields. Start loading it
+  // without holding the modal open behind a network round trip.
+  function selectProviderOption() {
+    if (String($('editVendorId').value) !== String(v.id)) return;
+    const match = _knownProviders.find(function(x) { return x.id === v.provider; });
+    if (match) {
+      $('vendorProviderSelect').value = v.provider;
+      $('vendorProvider').style.display = 'none';
+      $('vendorProvider').value = '';
+    } else {
+      $('vendorProviderSelect').value = '__custom__';
+      $('vendorProvider').style.display = '';
+      $('vendorProvider').value = v.provider;
+    }
+  }
+  if (_knownProviders.length) {
+    renderProviderSelectOptions();
+    selectProviderOption();
+  } else {
+    loadProviderSelect().then(selectProviderOption).catch(function() {});
+  }
 }
 
 function closeVendorModal() { $('vendorModal').classList.remove('open'); }
@@ -5294,6 +6272,9 @@ async function saveVendor() {
   const sel = $('vendorProviderSelect');
   const customInput = $('vendorProvider');
   const providerVal = sel.value === '__custom__' ? customInput.value.trim() : (sel.value || customInput.value.trim());
+  let headers;
+  try { headers = collectVendorHeaders(); }
+  catch (e) { showToast(String(e.message || e), 'error'); return; }
   const data = {
     name: $('vendorName').value.trim(),
     provider: providerVal || 'custom',
@@ -5303,10 +6284,12 @@ async function saveVendor() {
     proxy_target: $('vendorProxyEnabled').checked ? $('vendorProxyTarget').value.trim() : '',
     tags: parseTagsInput(($('vendorTags') && $('vendorTags').value) || ''),
     checkin_url: ($('vendorCheckinUrl') && $('vendorCheckinUrl').value.trim()) || '',
+    browser_checkin_enabled: !$('vendorBrowserCheckinEnabled') || $('vendorBrowserCheckinEnabled').checked,
+    browser_checkin_script: ($('vendorBrowserCheckinScript') && $('vendorBrowserCheckinScript').value) || '',
     type: $('vendorTypeSelect') ? $('vendorTypeSelect').value : '',
     status: $('vendorStatus') ? $('vendorStatus').value : 'normal',
     access_token_user_id: ($('vendorAccessUserId') && $('vendorAccessUserId').value.trim()) || '',
-    headers: collectVendorHeaders(),
+    headers: headers,
   };
   if (!data.name) { alert(_('validation.nameRequired') || 'Name is required'); return; }
   setButtonLoading(btn, true, _('common.saving') || 'Saving...');
@@ -5321,6 +6304,7 @@ async function saveVendor() {
     closeVendorModal();
     showToast(_('toast.saved') || 'Saved', 'success');
     await loadVendors({ focusVendorId: id || res.id });
+    if (document.querySelector('#view-checkin.active')) await loadCheckinPage();
   } catch (e) {
     showToast(String(e && e.message || e), 'error');
   } finally {
@@ -5402,6 +6386,10 @@ function showAddKeyModal() {
   $('keyApiKey').value = '';
   if ($('keyNotes')) $('keyNotes').value = '';
   if ($('keyRole')) $('keyRole').value = '';
+  if ($('keySkipHealth')) $('keySkipHealth').checked = false;
+  $('keyFetchModels').checked = true;
+  $('keyManualModels').value = '';
+  toggleManualModels();
   if ($('keyBalanceToken')) $('keyBalanceToken').value = '';
   _balanceTokenCleared = false;
   _setBalanceTokenClearable(false);
@@ -5466,6 +6454,10 @@ function toggleKeyVisibility() {
   }
 }
 
+function toggleManualModels() {
+  $('keyManualModelsGroup').style.display = $('keyFetchModels').checked ? 'none' : '';
+}
+
 async function saveKey() {
   const kid = $('editKeyId').value;
   const data = {
@@ -5474,7 +6466,13 @@ async function saveKey() {
     notes: ($('keyNotes') && $('keyNotes').value.trim()) || '',
     role: ($('keyRole') && $('keyRole').value) || '',
     check_model: _readKeyCheckModel(),
+    skip_health_monitoring: !!( $('keySkipHealth') && $('keySkipHealth').checked ),
+    fetch_models: $('keyFetchModels').checked,
   };
+  if (!data.fetch_models) {
+    data.models = Array.from(new Set($('keyManualModels').value.split(/[\n,，]+/).map(function(m) { return m.trim(); }).filter(Boolean)));
+    if (!data.models.length) { showToast(_('keyModal.manualModelsRequired'), 'error'); return; }
+  }
   // Send the balance token only when the user typed one (so editing a key does
   // not wipe it), or when they explicitly asked to clear it.
   var balTok = ($('keyBalanceToken') && $('keyBalanceToken').value.trim()) || '';
@@ -5506,7 +6504,7 @@ async function saveKey() {
     keyIdToCheck = created && created.key && created.key.id;
   }
   closeKeyModal();
-  if (keyIdToCheck && vendorIdToCheck) {
+  if (keyIdToCheck && vendorIdToCheck && !data.skip_health_monitoring) {
     checkKeyHealth(vendorIdToCheck, keyIdToCheck);
   }
   if (selectedVendorId) selectVendor(selectedVendorId);
@@ -5524,6 +6522,10 @@ async function editKey(vendorId, keyId) {
   $('keyApiKey').value = k.api_key;
   if ($('keyNotes')) $('keyNotes').value = k.notes || '';
   if ($('keyRole')) $('keyRole').value = k.role || '';
+  if ($('keySkipHealth')) $('keySkipHealth').checked = !!k.skip_health_monitoring;
+  $('keyFetchModels').checked = k.fetch_models !== false;
+  $('keyManualModels').value = (k.models || []).map(_modelId).filter(Boolean).join('\n');
+  toggleManualModels();
   if ($('keyBalanceToken')) $('keyBalanceToken').value = '';
   _balanceTokenCleared = false;
   _setBalanceTokenClearable(!!k.access_token_set);
@@ -5581,19 +6583,28 @@ async function checkKeyHealth(vendorId, keyId) {
 }
 
 async function syncKey(vendorId, keyId) {
-  // Sends a full push. The server now promotes any scoped push to a full
-  // reconcile (backends.normalize_push_scope) because honouring a scope would
-  // let most adapters delete every other vendor's entries from the engine
-  // files. Sending an unscoped push here keeps the two paths identical.
-  return _syncWithStreamProgress({}, _('sync.syncingKey') || 'Syncing key…');
+  // Explicit per-key sync: ask the server to write this key *now*, skipping
+  // health verdicts (force). The server still promotes the scope to a full
+  // reconcile for safety (backends.normalize_push_scope), so no other engine
+  // entry is deleted; force only decides which keys are eligible.
+  return _syncWithStreamProgress(
+    { key_ids: [vendorId + ':' + keyId], force: true },
+    _('sync.syncingKey') || 'Syncing key…'
+  );
 }
 
 async function syncModel(vendorId, keyId, modelId) {
-  return _syncWithStreamProgress({}, _('sync.syncingModel') || 'Syncing model…');
+  return _syncWithStreamProgress(
+    { key_ids: [vendorId + ':' + keyId], force: true },
+    _('sync.syncingModel') || 'Syncing model…'
+  );
 }
 
 async function syncVendor(vendorId) {
-  return _syncWithStreamProgress({}, _('sync.syncingVendor') || 'Syncing vendor…');
+  return _syncWithStreamProgress(
+    { vendor_ids: [vendorId], force: true },
+    _('sync.syncingVendor') || 'Syncing vendor…'
+  );
 }
 
 async function _syncWithStreamProgress(body, title) {
@@ -5634,18 +6645,40 @@ if (!resp.ok) {
           var data = JSON.parse(line.slice(6));
         } catch (e) { continue; }
         if (data.done === 'done') {
+          var keys = data.keys || {};
+          var keyInfo;
+          if (data.force) {
+            // Explicit per-key/vendor sync: the eligible-key ratio is noise.
+            // Only call out keys that could not be written for lack of models.
+            keyInfo = '';
+            var forcedNoModels = Number(keys.keys_no_models || 0);
+            if (forcedNoModels > 0) {
+              keyInfo = ' · ' + ((_('sync.keysNoModels') || '{n} key(s) have no model list, skipped').replace('{n}', String(forcedNoModels)));
+            }
+          } else {
+            keyInfo = (keys.keys_syncable != null)
+              ? ' · ' + (keys.keys_syncable) + '/' + (keys.keys_total || '?') + ' keys'
+              : '';
+            var noModels = Number(keys.keys_no_models || 0);
+            if (noModels > 0) {
+              keyInfo += ' · ' + ((_('sync.keysNoModels') || '{n} key(s) have no model list, skipped').replace('{n}', String(noModels)));
+            }
+          }
           if (taskId) {
             var totalN = data.total || data.ok + data.fail;
             completeTask(taskId, {
               status: data.fail > 0 ? (data.ok > 0 ? 'partial' : 'error') : 'success',
               error: data.fail > 0 && !data.ok ? (data.error || data.message || '') : '',
-              detail: (_('sync.pushDone') || 'Synced') + ' — ' + data.ok + ' ok, ' + data.fail + ' fail',
+              detail: (_('sync.pushDone') || 'Synced') + ' — ' + data.ok + ' ok, ' + data.fail + ' fail' + keyInfo,
               cur: totalN,
               total: totalN,
             });
           }
-          if (data.fail === 0) showToast((_('sync.pushDone') || 'Backends synced'), 'success');
-          else showToast((_('sync.pushDoneFail') || 'Sync incomplete: {n} failed').replace('{n}', data.fail), 'warn');
+          var okText = data.force
+            ? (_('sync.keyPushed') || 'Key pushed to engines')
+            : (_('sync.pushDone') || 'Backends synced');
+          if (data.fail === 0) showToast(okText + keyInfo, 'success');
+          else showToast((_('sync.pushDoneFail') || 'Sync incomplete: {n} failed').replace('{n}', data.fail) + keyInfo, 'warn');
           return data;
         } else {
           if (taskId) {
@@ -5661,6 +6694,11 @@ if (!resp.ok) {
         }
       }
     }
+    // Stream closed without a terminal event: never leave the task spinning.
+    var incomplete = (_('sync.pushInterrupted') || 'Sync stream closed early');
+    if (taskId) completeTask(taskId, { status: 'error', error: incomplete, detail: incomplete });
+    showToast(incomplete, 'error');
+    return null;
   } catch (e) {
     var msg = String(e && e.message || e);
     if (taskId) completeTask(taskId, { error: msg, detail: msg });
@@ -6056,7 +7094,12 @@ function _modelEndpointCandidates(k, mid) {
   var state = (k.endpoint_capabilities || {})[mid] || {};
   var checks = state.checks || {};
   var found = Object.keys(checks);
-  if (found.length) return found;
+  var v = (_currentVendor && _currentVendor.id === _modelsModalCtx.vendorId) ? _currentVendor : null;
+  var ep = String((v && v.endpoint_type) || '').toLowerCase();
+  var pinned = ep === 'openai_chat' || ep === 'openai_responses';
+  if (['openai_embeddings','tavily_search','deepgram_listen'].includes(ep)) return [ep];
+  if (found.length && !pinned) return found;
+  if (pinned && found.length && found.every(function(e) { return !['openai_chat','openai_responses','anthropic_messages','gemini_generate'].includes(e); })) return found;
   var lower = String(mid || '').toLowerCase();
   if (/dall-e|dalle|gpt-image|imagen|flux|stable-diffusion|-image|image-/.test(lower)) return ['openai_images'];
   if (/sora|runway|kling|veo|-video|video-/.test(lower)) return ['openai_videos'];
@@ -6064,8 +7107,7 @@ function _modelEndpointCandidates(k, mid) {
     if (/translat/.test(lower)) return ['openai_translations', 'openai_audio'];
     return ['openai_audio', 'openai_translations'];
   }
-  var v = (_currentVendor && _currentVendor.id === _modelsModalCtx.vendorId) ? _currentVendor : null;
-  var ep = String((v && v.endpoint_type) || '').toLowerCase();
+  if (pinned) return [ep];
   var prov = String((v && v.provider) || '').toLowerCase();
   if (ep === 'anthropic' || prov === 'anthropic' || prov === 'claude') return ['anthropic_messages'];
   if (ep === 'google' || ep === 'gemini' || prov === 'google' || prov === 'gemini') return ['gemini_generate'];
@@ -6181,7 +7223,9 @@ var _modelsModalCheckModels = [];
 
 function renderModelsModalList(k) {
   const models = k.models || [];
-  const disabled = new Set(k.disabled_models || []);
+  // Keys that skip health monitoring ignore health-written disabled flags
+  // (sync writes the whole inventory); an explicit sync_models list still wins.
+  const disabled = new Set(k.skip_health_monitoring ? [] : (k.disabled_models || []));
   const healthMap = k.model_health || {};
   const syncModels = Array.isArray(k.sync_models) ? new Set(k.sync_models.map(String)) : null;
   const checkModel = String(k.check_model || '').trim();
@@ -6323,7 +7367,7 @@ list.innerHTML = '';
       '<div class="model-row-main">',
         '<span class="dot ' + (mh.healthy === true ? 'healthy' : mh.healthy === false ? 'unhealthy' : 'unknown') + '"></span>',
         '<code class="model-id" title="' + esc(mid) + '">' + esc(mid) + '</code>',
-        (quality.score != null ? '<span class="quality-inline-score" title="' + esc(_('quality.score') || 'Quality score') + '">' + Number(quality.score) + '</span>' : ''),
+        (quality.benchmark_version === 3 && quality.status === 'completed' && quality.score != null ? '<span class="quality-inline-score" title="' + esc(_('quality.score') || 'Quality score') + '">' + Number(quality.score) + '</span>' : ''),
         priceLabel,
         '<span class="model-health ' + hClass + '" title="' + esc(hText) + '">' + esc(hText) + (latency ? ' · ' + latency : '') + '</span>',
         (rawDetail ? '<button class="btn-icon" title="' + esc(rawDetail) + '" onclick="event.stopPropagation();showToast(' + JSON.stringify(rawDetail) + ', \'info\')">ⓘ</button>' : ''),
@@ -6356,6 +7400,38 @@ list.innerHTML = '';
         '<button class="btn btn-sm" onclick="checkModelEndpoints(\'' + esc(_modelsModalCtx.vendorId) + '\',\'' + esc(_modelsModalCtx.keyId) + '\',\'' + esc(mid).replace(/'/g, "\\'") + '\')">Check endpoints</button>',
       '</div>',
     ].join('');
+    const aliasVendorId = _modelsModalCtx.vendorId;
+    const aliasKeyId = _modelsModalCtx.keyId;
+    const aliasGroup = document.createElement('div');
+    aliasGroup.className = 'model-row-actions';
+    const aliasLabel = document.createElement('label');
+    aliasLabel.textContent = _('modelsModal.alias');
+    const aliasInput = document.createElement('input');
+    aliasInput.type = 'text';
+    aliasInput.value = (k.model_aliases || {})[mid] || '';
+    aliasInput.placeholder = mid;
+    aliasInput.title = _('modelsModal.aliasHint');
+    aliasLabel.appendChild(aliasInput);
+    const aliasSave = document.createElement('button');
+    aliasSave.className = 'btn btn-sm';
+    aliasSave.textContent = _('modal.save');
+    aliasSave.onclick = async function() {
+      aliasSave.disabled = true;
+      try {
+        var aliases = {};
+        aliases[mid] = aliasInput.value.trim();
+        var result = await api('/api/vendors/' + aliasVendorId + '/keys/' + aliasKeyId, {
+          method: 'PUT', body: JSON.stringify({model_aliases: aliases})
+        });
+        k.model_aliases = result.model_aliases || {};
+        aliasInput.value = k.model_aliases[mid] || '';
+        showToast(_('modelsModal.aliasSaved'), 'success');
+      } catch (err) { showToast(String(err.message || err), 'error'); }
+      finally { aliasSave.disabled = false; }
+    };
+    aliasGroup.appendChild(aliasLabel);
+    aliasGroup.appendChild(aliasSave);
+    row.appendChild(aliasGroup);
     list.appendChild(row);
   });
 }
@@ -6519,18 +7595,101 @@ async function checkKeyModelsFromModal() {
   }
 }
 
-async function checkModelQuality(vendorId, keyId, modelId) {
-  var title = (_('quality.evaluating') || 'Evaluating quality') + ': ' + modelId;
-  var taskId = createTask({ type: 'quality', title: title, detail: _('quality.costNote') || 'Runs four short benchmark requests', cur: 0, total: 4 });
+var _qualityJobs = new Map();
+var _qualityCancelled = new Set();
+
+function qualityFailureReason(result) {
+  if (result.error) return result.error;
+  var sample = (result.results || []).find(function(item) { return item.status === 'error'; });
+  if (sample) {
+    var key = 'quality.reason.' + sample.reason;
+    var label = _(key);
+    return (sample.http_status ? 'HTTP ' + sample.http_status + ' · ' : '') +
+      (label === key ? sample.reason : label) + ' · ' + sample.id;
+  }
+  return result.stop_reason || result.status || _('quality.jobMissing');
+}
+
+function qualityProgressText(event) {
+  return (event.model || '') + ' · ' + (event.case_id || _('quality.phase.' + event.phase)) +
+    ' · ' + (event.completed || 0) + '/' + (event.total || 0) +
+    (event.updated_at ? ' · ' + Math.max(0, Math.floor(Date.now() / 1000 - event.updated_at)) + 's' : '');
+}
+
+async function qualityJobApi(path, opts) {
+  const controller = new AbortController();
+  const timer = setTimeout(function() { controller.abort(); }, 15000);
   try {
-    var res = await api('/api/vendors/' + vendorId + '/keys/' + keyId + '/models/' + encodeURIComponent(modelId) + '/quality', { method: 'POST' });
+    const result = await api(path, Object.assign({}, opts || {}, {signal: controller.signal}));
+    if (result.error) throw new Error((typeof result.status === 'number' ? 'HTTP ' + result.status + ' · ' : '') + result.error);
+    return result;
+  } catch (error) {
+    if (error.name === 'AbortError') throw new Error(_('quality.controlTimeout'));
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+async function cancelQualityTask(taskId) {
+  _qualityCancelled.add(taskId);
+  const ids = _qualityJobs.get(taskId) || new Set();
+  const results = await Promise.allSettled(Array.from(ids).map(function(id) {
+    return qualityJobApi('/api/quality/jobs/' + id + '/cancel', {method: 'POST'});
+  }));
+  const failed = results.find(function(r) { return r.status === 'rejected'; });
+  if (failed) showToast(String(failed.reason), 'error');
+  updateTask(taskId, {detail: _('quality.cancelling')});
+}
+
+async function runQualityJob(path, options, taskId, onProgress) {
+  if (_qualityCancelled.has(taskId)) throw new Error(_('quality.cancelled'));
+  let job = await qualityJobApi(path + '?async=1', {method: 'POST', body: JSON.stringify(options)});
+  const id = job.id;
+  if (!id) throw new Error(_('quality.jobMissing'));
+  if (!_qualityJobs.has(taskId)) _qualityJobs.set(taskId, new Set());
+  _qualityJobs.get(taskId).add(id);
+  try {
+    while (true) {
+      if (_qualityCancelled.has(taskId)) {
+        await qualityJobApi('/api/quality/jobs/' + id + '/cancel', {method: 'POST'});
+        throw new Error(_('quality.cancelled'));
+      }
+      const progress = job.progress || {};
+      if (onProgress) onProgress(progress);
+      else updateTask(taskId, {cur: progress.completed || 0, total: progress.total || 0, detail: qualityProgressText(progress)});
+      if (job.status !== 'running') {
+        if (job.status !== 'completed') throw new Error(job.error || _('quality.cancelled'));
+        return job.result;
+      }
+      await new Promise(function(resolve) { setTimeout(resolve, 1000); });
+      job = await qualityJobApi('/api/quality/jobs/' + id);
+    }
+  } catch (error) {
+    // A lost browser connection must not leave all remaining paid samples running.
+    try { await qualityJobApi('/api/quality/jobs/' + id + '/cancel', {method: 'POST'}); } catch (_) {}
+    throw error;
+  } finally {
+    _qualityJobs.get(taskId).delete(id);
+    if (!_qualityJobs.get(taskId).size) _qualityJobs.delete(taskId);
+  }
+}
+
+async function checkModelQuality(vendorId, keyId, modelId) {
+  var options = qualitySettings();
+  var taskTotal = ({standard:44, community:8, quick:12}[options.profile]) * options.repeats;
+  var title = (_('quality.evaluating') || 'Evaluating quality') + ': ' + modelId;
+  if (!confirm((_('quality.confirmRun') || 'Run {count} test tasks?').replace('{count}', taskTotal))) return;
+  var taskId = createTask({ type: 'quality', title: title, detail: _('quality.costNote') || 'Diagnostic model evaluation', cur: 0, total: taskTotal });
+  try {
+    var res = await runQualityJob('/api/vendors/' + vendorId + '/keys/' + keyId + '/models/' + encodeURIComponent(modelId) + '/quality', options, taskId);
+    if (res.error) throw new Error(res.error);
     var detail = (_('quality.result') || 'Score {score}, {correct}/{total} correct, {latency}ms')
       .replace('{score}', res.score != null ? res.score : 0)
       .replace('{correct}', res.correct != null ? res.correct : 0)
       .replace('{total}', res.total != null ? res.total : 0)
       .replace('{latency}', res.avg_latency_ms != null ? res.avg_latency_ms : 0);
-    var status = (res.correct || 0) === (res.total || 0) ? 'success' : ((res.correct || 0) ? 'partial' : 'error');
-    completeTask(taskId, { status: status, error: status === 'error' ? detail : '', detail: detail, cur: 4, total: 4 });
+    var status = res.status === 'completed' ? 'success' : (res.completed ? 'partial' : 'error');
+    if (status !== 'success') detail += ' · ' + qualityFailureReason(res);
+    completeTask(taskId, { status: status, error: status === 'error' ? detail : '', detail: detail, cur: taskTotal, total: taskTotal });
     showToast(detail, status === 'success' ? 'success' : 'error');
     await selectVendor(vendorId);
     var vendor = (_allVendorsData || []).find(function(v) { return v.id === vendorId; });
@@ -6540,7 +7699,7 @@ async function checkModelQuality(vendorId, keyId, modelId) {
     return res;
   } catch (e) {
     var err = String(e && e.message || e);
-    completeTask(taskId, { error: err, detail: err, cur: 4, total: 4 });
+    completeTask(taskId, { error: err, detail: err });
     showToast(err, 'error');
   }
 }
@@ -6552,13 +7711,20 @@ async function checkKeyQualityFromModal() {
   var vendor = (_allVendorsData || []).find(function(v) { return v.id === vendorId; });
   var key = vendor && (vendor.keys || []).find(function(k) { return k.id === keyId; });
   var models = (key && key.models || []).map(_modelId).filter(Boolean);
-  var taskId = createTask({ type: 'quality', title: _('quality.evaluatingKey') || 'Evaluating all usable models', detail: _('quality.costNote') || 'Runs four short requests per model', cur: 0, total: Math.max(1, models.length * 4) });
+  var options = qualitySettings();
+  var perModel = ({standard:44, community:8, quick:12}[options.profile]) * options.repeats;
+  var totalRequests = Math.max(1, models.length * perModel);
+  if (!confirm((_('quality.confirmRun') || 'Run {count} test tasks?').replace('{count}', totalRequests))) return;
+  var taskId = createTask({ type: 'quality', title: _('quality.evaluatingKey') || 'Evaluating all usable models', detail: _('quality.costNote') || 'Diagnostic model evaluation', cur: 0, total: totalRequests });
   var btn = $('modelsQualityBtn');
   if (btn) btn.disabled = true;
   try {
-    var res = await api('/api/vendors/' + vendorId + '/keys/' + keyId + '/quality', { method: 'POST' });
+    var res = await runQualityJob('/api/vendors/' + vendorId + '/keys/' + keyId + '/quality', options, taskId);
+    if (res.error) throw new Error(res.error);
     var detail = (_('quality.keyResult') || '{ok} models evaluated, {fail} failed').replace('{ok}', res.ok || 0).replace('{fail}', res.fail || 0);
-    completeTask(taskId, { status: res.fail ? (res.ok ? 'partial' : 'error') : 'success', error: res.fail && !res.ok ? detail : '', detail: detail, cur: Math.max(1, models.length * 4), total: Math.max(1, models.length * 4) });
+    var failures = (res.results || []).filter(function(item) { return item.error || item.status !== 'completed'; });
+    if (failures.length) detail += ' · ' + failures.map(function(item) { return (item.model || '') + ': ' + qualityFailureReason(item); }).join(' · ');
+    completeTask(taskId, { status: res.fail ? (res.ok ? 'partial' : 'error') : 'success', error: res.fail && !res.ok ? detail : '', detail: detail, cur: totalRequests, total: totalRequests });
     showToast(detail, res.fail ? 'error' : 'success');
     await selectVendor(vendorId);
     var refreshed = (_allVendorsData || []).find(function(v) { return v.id === vendorId; });
@@ -6707,7 +7873,7 @@ function _normalizeBatchEntry(e, usedNames) {
     keyName = _defaultKeyName(apiKey);
   }
   var ep = (e.endpoint_type || 'openai').toLowerCase();
-  if (ep !== 'anthropic' && ep !== 'openai') ep = 'openai';
+  if (!['openai', 'openai_chat', 'openai_responses', 'anthropic'].includes(ep)) ep = 'openai';
   var url = (e.api_url || '').trim().replace(/\/+$/, '');
   if (ep === 'openai' && url && (/\/anthropic\b/i.test(url) || /api\.anthropic\.com/i.test(url))) {
     ep = 'anthropic';
@@ -6786,7 +7952,7 @@ function _rowInvalidReason(e) {
 function _annotateBatchDuplicates() {
   // Map existing secrets -> vendor/key name
   var secretMap = {};
-  (_allVendorsData || []).forEach(function(v) {
+  (_batchKeyIndex || []).forEach(function(v) {
     (v.keys || []).forEach(function(k) {
       var s = String(k.api_key || '').trim();
       if (s) secretMap[s] = { vendor: v.name || v.provider, key: k.name || k.id };
@@ -6866,7 +8032,8 @@ function renderBatchPreview() {
        + '<td class="col-key"><input class="batch-key" type="text" value="' + esc(e.api_key || '') + '" '
        + 'placeholder="sk-..." oninput="_markBatchDirty()" spellcheck="false" autocomplete="off"></td>'
       + '<td><select class="batch-endpoint" onchange="_markBatchDirty()" title="Legacy import hint; models are checked after import">'
-      + '<option value="openai"' + (e.endpoint_type !== 'anthropic' ? ' selected' : '') + '>' + esc(_('endpoint.openaiShort') || 'OpenAI') + ' (auto-detect)</option>'
+      + '<option value="openai"' + (e.endpoint_type === 'openai' ? ' selected' : '') + '>' + esc(_('endpoint.openaiShort') || 'OpenAI') + ' (auto-detect)</option>'
+      + ['openai_chat', 'openai_responses'].map(function(ep) { return '<option value="' + ep + '"' + (e.endpoint_type === ep ? ' selected' : '') + '>OpenAI ' + (ep === 'openai_chat' ? 'Chat' : 'Responses') + '</option>'; }).join('')
       + '<option value="anthropic"' + (e.endpoint_type === 'anthropic' ? ' selected' : '') + '>' + esc(_('endpoint.anthropic') || 'Anthropic') + ' (compatibility hint)</option>'
       + '</select></td>'
       + '<td>' + statusHtml + '</td>'
@@ -7023,7 +8190,7 @@ async function applyBatchImport() {
       api_url: (e.api_url || '').trim().replace(/\/+$/, ''),
       api_key: (e.api_key || '').trim(),
       name: (e.name || '').trim() || _defaultKeyName(e.api_key),
-      endpoint_type: e.endpoint_type === 'anthropic' ? 'anthropic' : 'openai',
+      endpoint_type: e.endpoint_type || 'openai',
     };
   });
 
@@ -7144,7 +8311,9 @@ function closeBatchImportModal() {
   if (btn) btn.disabled = false;
 }
 
-function showBatchImportModal() {
+var _batchKeyIndex = [];
+async function showBatchImportModal() {
+  try { _batchKeyIndex = await getKeyIndex(); } catch (err) { showToast(err.message,'error'); return; }
   $('batchImportText').value = '';
   $('batchImportPreview').style.display = 'none';
   $('batchApplyBtn').style.display = 'none';
@@ -7207,9 +8376,10 @@ async function loadPushPreview() {
   var keysHint = $('pushPreviewKeysHint');
   if (keysHint) {
     keysHint.style.display = '';
-    keysHint.textContent = (_('sync.pushPreviewKeys') || 'Keys: {syncable} syncable / {healthy} healthy / {enabled} enabled / {total} total (rows below are backends, not keys)')
+    keysHint.textContent = (_('sync.pushPreviewKeys') || 'Keys: {syncable} syncable / {healthy} healthy ({stale} older than 24h, still pushed) / {enabled} enabled / {total} total (rows below are backends, not keys)')
       .replace('{syncable}', String(keys.syncable != null ? keys.syncable : '—'))
       .replace('{healthy}', String(keys.healthy != null ? keys.healthy : '—'))
+      .replace('{stale}', String(keys.stale != null ? keys.stale : '—'))
       .replace('{enabled}', String(keys.enabled != null ? keys.enabled : '—'))
       .replace('{total}', String(keys.total != null ? keys.total : '—'));
   }
@@ -7240,6 +8410,11 @@ async function loadPushPreview() {
     var filesHtml = files.length
       ? files.map(function(p) { return '<div class="mono" style="font-size:11px;word-break:break-all">' + esc(p) + '</div>'; }).join('')
       : '<span class="muted">—</span>';
+    if (it.gateway_sync && it.gateway_sync.mode === 'gateway') {
+      filesHtml += (it.gateway_sync.groups || []).map(function(group) {
+        return '<div class="mono" style="font-size:11px;overflow-wrap:anywhere">' + esc(group.name + ' · ' + group.protocol + ' · ' + group.base_url + ' · ' + group.credential_ref) + '</div>';
+      }).join('');
+    }
     var kc = (it.key_count != null) ? String(it.key_count) : '—';
     var kcTip = will ? esc(_('sync.keysPoolHint') || 'Syncable key pool (backend may filter further)') : '';
     html += '<tr class="' + (will ? '' : 'batch-row-warn') + '">'
@@ -7573,6 +8748,16 @@ async function onBackupFileSelected(ev) {
         .replace('{v}', res.vendors_added || 0)
         .replace('{k}', res.keys_added || 0)
         .replace('{s}', res.keys_skipped || 0);
+    if (res.groups_imported != null) {
+      msg += ' · ' + (_('backup.gatewayDone') || 'gateway groups {g}, unavailable {u}')
+        .replace('{g}', res.groups_imported || 0)
+        .replace('{u}', res.groups_skipped || 0);
+    }
+  }
+  if (mode === 'replace' && res.groups_imported != null) {
+    msg += ' · ' + (_('backup.gatewayDone') || 'gateway groups {g}, unavailable {u}')
+      .replace('{g}', res.groups_imported || 0)
+      .replace('{u}', res.groups_skipped || 0);
   }
   showToast(msg, 'success', {
     duration: 10000,
@@ -7787,22 +8972,15 @@ async function switchLang(lang) {
   if (!lang) return;
   var res = null;
   try {
-    res = await api('/api/lang', { method: 'POST', body: JSON.stringify({ lang: lang }) });
+    res = await api('/api/lang?view=single', { method: 'POST', body: JSON.stringify({ lang: lang }) });
   } catch (e) {}
 
-  // Hot-update locale packs from server (avoids stale embedded ALL_LOCALES)
-  if (res && res.locales) {
-    ALL_LOCALES = res.locales;
-  }
-  if (res && res.lang) lang = res.lang;
+  if (!res || !res.lang || !res.strings) { $('langSelect').value=CURRENT_LANG; return; }
+  lang = res.lang;
 
   CURRENT_LANG = lang;
   document.documentElement.lang = lang;
-  var pack = (ALL_LOCALES && ALL_LOCALES[lang]) || {};
-  LOCALE_STRINGS = Object.assign({}, (ALL_LOCALES && ALL_LOCALES['en']) || {}, pack);
-  if (res && res.strings) {
-    LOCALE_STRINGS = res.strings;
-  }
+  LOCALE_STRINGS = res.strings;
   if (document.getElementById('langSelect')) {
     document.getElementById('langSelect').value = lang;
   }
@@ -7866,9 +9044,10 @@ async function importStatsFromOpenClaw() {
   var added = res.added || 0;
   var oc = (res.openclaw && res.openclaw.added) || 0;
   var opc = (res.opencode && res.opencode.added) || 0;
+  var codex = (res.codex_cli && res.codex_cli.added) || 0;
   var msg = (_('stats.importDone') || 'Synced: {added}')
     .replace('{added}', added);
-  if (oc || opc) msg += ' · OpenClaw ' + oc + ' · OpenCode ' + opc;
+  if (oc || opc || codex) msg += ' · OpenClaw ' + oc + ' · OpenCode ' + opc + ' · Codex CLI ' + codex;
   showToast(msg, 'success');
   loadStats();
 }
@@ -8520,11 +9699,14 @@ async function loadStats() {
   $('statTotalCost').textContent = formatCost(total.total_cost);
   var hint = $('statCostHint');
   if (hint) {
-    if (total.cost_estimated) {
+    if (total.cost_estimated || total.cost_has_unpriced_cache) {
       hint.style.display = '';
-      hint.textContent = '≈ ' + (_('stats.costEstimated') || 'estimated');
+      hint.textContent = (total.cost_estimated ? '≈ ' + (_('stats.costEstimated') || 'estimated') : '')
+        + (total.cost_has_unpriced_cache ? ' · ' + (_('stats.costUnpricedCache') || 'cache unpriced') : '');
       hint.title = (_('stats.costEstimatedHint') || 'Some costs are estimated from token prices when providers report 0')
-        + ' (' + (total.cost_estimated_count || 0) + '/' + (total.count || 0) + ')';
+        + ' (' + (total.cost_estimated_count || 0) + '/' + (total.count || 0) + ')'
+        + (total.cost_has_unpriced_cache ? '\n' + (_('stats.costUnpricedCacheHint') || 'Cached input tokens are excluded because no cache rate is verified')
+          + ': ' + fmtNum(total.unpriced_cache_tokens) + ' tokens; Codex subtotal $' + Number(total.estimated_cost_subtotal || 0).toFixed(6) : '');
     } else {
       hint.style.display = 'none';
       hint.textContent = '';
@@ -8584,7 +9766,7 @@ async function loadStats() {
       cells = cells.concat([
         '<td><span class="badge-status ' + (ok ? 'ok' : 'fail') + '">' + (ok ? _('stats.success') : (r.status_code || _('stats.fail'))) + '</span></td>',
         '<td>' + fmtNum(r.total_tokens) + '</td>',
-        '<td class="cost-text">' + (r._cost_estimated ? '≈ ' : '') + formatCost(r.cost || 0) + '</td>',
+      '<td class="cost-text" title="' + esc(r.source === 'codex_cli' && r.cached_input_tokens ? ((_('stats.costUnpricedCacheHint') || 'Cached input excluded') + ': ' + fmtNum(r.cached_input_tokens)) : '') + '">' + (r._cost_estimated ? '≈ ' : '') + formatCost(r.cost || 0) + '</td>',
         '<td>' + (r.elapsed_ms ? r.elapsed_ms + 'ms' : '-') + '</td>',
         '<td><a href="#" class="stats-link" onclick="statsDrillSource(\'' + esc(srcId).replace(/'/g, "\\'") + '\');return false">' + esc(srcLabel) + '</a></td>',
         '<td class="err-cell">' + esc(r.error || '') + '</td>',
@@ -8641,7 +9823,7 @@ async function loadStats() {
       '<td class="fail-text">' + fmtNum(s.fail_count) + '</td>',
       '<td>' + rateBar(s.success_rate || 0) + '</td>',
       '<td>' + fmtNum(s.total_tokens) + '</td>',
-      '<td class="cost-text">' + formatCost(s.total_cost) + '</td>',
+      '<td class="cost-text" title="' + esc((s.cost_estimated ? '≈ ' : '') + (s.cost_has_unpriced_cache ? ((_('stats.costUnpricedCacheHint') || 'Cached input excluded') + ': ' + fmtNum(s.unpriced_cache_tokens)) : '')) + '">' + (s.cost_estimated ? '≈ ' : '') + formatCost(s.total_cost) + (s.cost_has_unpriced_cache ? ' ⚠' : '') + '</td>',
     ].join('');
     tbody.appendChild(tr);
   });
@@ -8839,8 +10021,8 @@ async function removeProfile(name) {
 }
 
 async function loadSettingsPage() {
-  var s = await api('/api/settings');
-  if (s.error) return;
+  var [s, catalog] = await Promise.all([api('/api/settings'), api('/api/pricing')]);
+  if (s.error || catalog.error) return;
   var en = $('setHealthEnabled');
   var iv = $('setHealthInterval');
   var tok = $('setAccessToken');
@@ -8883,8 +10065,10 @@ async function loadSettingsPage() {
   }
   var pj = $('setPricingJson');
   if (pj) {
-    var pricing = s.pricing || {};
+    _pricingCatalog = catalog;
+    var pricing = catalog.user || s.pricing || {};
     pj.value = Object.keys(pricing).length ? JSON.stringify(pricing, null, 2) : '';
+    renderModelPricingRows();
   }
   _settingsDirty = false;
   var dirtyHint = $('settingsDirtyHint');
@@ -8971,20 +10155,164 @@ async function deletePolicy(id) {
   loadPoliciesList();
 }
 
-async function loadBuiltinPricingHint() {
-  var res = await api('/api/pricing');
-  if (res.error) { showToast(res.error, 'error'); return; }
-  var builtin = res.builtin || {};
-  // show a short sample of common models
-  var sampleKeys = Object.keys(builtin).slice(0, 12);
-  var sample = {};
-  sampleKeys.forEach(function(k){ sample[k] = builtin[k]; });
-  var pj = $('setPricingJson');
-  if (pj && !pj.value.trim()) {
-    pj.value = JSON.stringify(sample, null, 2);
-    onSettingsDirty();
+var _pricingCatalog = {};
+
+function pricingRate(raw) {
+  if (typeof raw === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw.trim())) raw = Number(raw);
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) throw new Error('invalid rate');
+  return raw;
+}
+
+function readPricingOverrides(raw = $('setPricingJson').value) {
+  var prices = Object.create(null);
+  if (!raw.trim()) return prices;
+  var parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid pricing');
+  for (var [name, rates] of Object.entries(parsed)) {
+    var key = name.trim().toLowerCase();
+    if (!key || Object.hasOwn(prices, key) || !rates || typeof rates !== 'object') throw new Error('invalid model');
+    if (Array.isArray(rates) && rates.length !== 2) throw new Error('invalid rate pair');
+    prices[key] = {
+      input: pricingRate(Array.isArray(rates) ? rates[0] : (rates.input ?? rates.prompt ?? rates.in)),
+      output: pricingRate(Array.isArray(rates) ? rates[1] : (rates.output ?? rates.completion ?? rates.out)),
+    };
   }
-  showToast((_('settings.pricingBuiltinLoaded') || 'Loaded {n} builtin prices as template').replace('{n}', sampleKeys.length), 'info');
+  return prices;
+}
+
+function writePricingOverrides(prices, render = true) {
+  $('setPricingJson').value = JSON.stringify(prices, null, 2);
+  onSettingsDirty();
+  if (render) renderModelPricingRows();
+}
+
+function renderModelPricingRows() {
+  var rows = $('pricingModelRows');
+  if (!rows) return;
+  rows.replaceChildren();
+  $('pricingCount').textContent = '';
+  $('pricingStatus').textContent = '';
+  var prices;
+  try { prices = readPricingOverrides(); }
+  catch (e) { $('pricingStatus').textContent = _('settings.pricingInvalid'); return; }
+  var builtin = _pricingCatalog.builtin || {};
+  var sources = _pricingCatalog.sources || {};
+  var custom = $('pricingOnlyCustom').checked;
+  var all = {...builtin, ...prices};
+  var q = $('pricingFilter').value.trim().toLowerCase();
+  var names = Object.keys(custom ? prices : all).filter(name =>
+    (name + ' ' + (Object.hasOwn(sources, name) ? sources[name].provider : '')).toLowerCase().includes(q)
+  ).sort((a, b) => a.localeCompare(b));
+  $('pricingCount').textContent = names.length + ' / ' + Object.keys(all).length;
+  var fragment = document.createDocumentFragment();
+  names.forEach(function(name) {
+    var tr = document.createElement('tr');
+    tr.dataset.model = name;
+    var source = Object.hasOwn(sources, name) ? sources[name] : null;
+    tr.insertCell().textContent = source?.model || name;
+    var info = document.createElement('span');
+    var reset = document.createElement('button');
+    function syncStatus(isCustom) {
+      info.textContent = _(isCustom ? 'settings.pricingCustom' : 'settings.pricingBuiltin');
+      reset.hidden = !isCustom;
+    }
+    ['input', 'output'].forEach(function(field) {
+      var cell = tr.insertCell();
+      var input = document.createElement('input');
+      input.type = 'number'; input.min = '0'; input.step = 'any'; input.required = true;
+      input.dataset.rate = field;
+      input.setAttribute('aria-label', name + ' · ' + _(field === 'input' ? 'settings.pricingInput' : 'settings.pricingOutput'));
+      input.value = all[name][field];
+      input.addEventListener('input', function() {
+        if (!input.validity.valid) return;
+        var draft = readPricingOverrides();
+        var current = draft[name] || builtin[name];
+        draft[name] = {...current, [field]: input.valueAsNumber};
+        writePricingOverrides(draft, false);
+        syncStatus(true);
+      });
+      input.addEventListener('change', function() {
+        var value = input.valueAsNumber;
+        if (!Number.isFinite(value) || value < 0 || !input.validity.valid) {
+          var prior = readPricingOverrides()[name] || builtin[name];
+          input.value = prior[field];
+          showToast(_('settings.pricingEntryInvalid'), 'error');
+        }
+      });
+      cell.append(input);
+    });
+    var sourceCell = tr.insertCell();
+    sourceCell.append(info);
+    if (source) {
+      var link = document.createElement('a');
+      link.href = source.url; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      link.textContent = source.provider + ' · ' + source.verified_on;
+      var details = document.createElement('div');
+      details.className = 'form-hint';
+      var fx = source.fx ? ' · USD 1 ≈ CNY ' + source.fx.cny_per_usd : '';
+      details.textContent = source.region + ' · ' + source.tier + ' · ' + source.currency + ' ' + source.input + ' / ' + source.output + fx;
+      sourceCell.append(document.createTextNode(' · '), link, details);
+    }
+    reset.type = 'button'; reset.className = 'btn btn-sm';
+    reset.textContent = _(source ? 'settings.pricingReset' : 'action.delete');
+    reset.addEventListener('click', function() { removeModelPricing(name); });
+    tr.insertCell().append(reset);
+    syncStatus(Object.hasOwn(prices, name));
+    fragment.append(tr);
+  });
+  rows.append(fragment);
+}
+
+function upsertModelPricing() {
+  var name = $('pricingModelName').value.trim().toLowerCase();
+  var input, output;
+  try {
+    if (!name) throw new Error('invalid model');
+    input = pricingRate($('pricingInputRate').valueAsNumber);
+    output = pricingRate($('pricingOutputRate').valueAsNumber);
+  } catch (e) { showToast(_('settings.pricingEntryInvalid'), 'error'); return; }
+  var prices;
+  try { prices = readPricingOverrides(); }
+  catch (_) { showToast(_('settings.pricingInvalid') || 'Invalid pricing JSON', 'error'); return; }
+  prices[name] = {input: input, output: output};
+  $('pricingFilter').value = '';
+  $('pricingOnlyCustom').checked = true;
+  $('pricingModelName').value = '';
+  $('pricingInputRate').value = '';
+  $('pricingOutputRate').value = '';
+  writePricingOverrides(prices);
+}
+
+function removeModelPricing(name) {
+  var prices;
+  try { prices = readPricingOverrides(); }
+  catch (_) { showToast(_('settings.pricingInvalid') || 'Invalid pricing JSON', 'error'); return; }
+  delete prices[name];
+  writePricingOverrides(prices);
+}
+
+function replacePricingDraft(prices) {
+  var previous = $('setPricingJson').value.trim();
+  if (previous && previous !== '{}' && !confirm(_('settings.pricingReplace'))) return false;
+  writePricingOverrides(prices);
+  return true;
+}
+
+function loadBuiltinPricingHint() {
+  var builtin = _pricingCatalog.builtin;
+  if (!builtin) { showToast(_pricingCatalog.error || _('common.loading'), 'error'); return; }
+  if (replacePricingDraft(builtin)) showToast(_('settings.pricingBuiltinLoaded').replace('{n}', Object.keys(builtin).length), 'info');
+}
+
+async function importModelPricing(input) {
+  var file = input.files[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    var raw = (await file.text()).trim();
+    if (!raw) throw new Error('empty JSON file');
+    replacePricingDraft(readPricingOverrides(raw));
+  } catch (e) { showToast(_('settings.pricingInvalid'), 'error'); }
 }
 
 async function saveSettingsPage() {
@@ -9019,23 +10347,10 @@ async function saveSettingsPage() {
   }
   var pj = $('setPricingJson');
   if (pj) {
-    var raw = (pj.value || '').trim();
-    if (!raw) {
-      body.pricing = {};
-    } else {
-      try {
-        body.pricing = JSON.parse(raw);
-      } catch (e) {
-        showToast(_('settings.pricingInvalid') || 'Invalid pricing JSON', 'error');
-        return;
-      }
-    }
+    try { body.pricing = readPricingOverrides(); }
+    catch (e) { $('pricingJsonEditor').open = true; pj.focus(); showToast(_('settings.pricingInvalid'), 'error'); return; }
   }
   var res = await api('/api/settings', { method: 'POST', body: JSON.stringify(body) });
-  // also push pricing via dedicated endpoint for merge clarity
-  if (body.pricing !== undefined) {
-    await api('/api/pricing', { method: 'POST', body: JSON.stringify({ pricing: body.pricing }) });
-  }
   if (res.error) { showToast(res.error, 'error'); return; }
   showToast(_('toast.saved') || 'Saved', 'success');
   if (tokEl) tokEl.value = '';
@@ -9150,6 +10465,7 @@ var _dsSelectedModels = {};
 var _dsModelPrices = {};
 
 async function loadRoutesPage() {
+  loadSmartGateway();
   var list = $('routesList');
   if (!list) return;
   list.innerHTML = '<div class="todo-empty">' + esc(_('common.loading') || 'Loading...') + '</div>';
@@ -9196,6 +10512,7 @@ async function showCreateDownstream() {
   if ($('dsEpVideo')) $('dsEpVideo').checked = false;
   if ($('dsEpAudio')) $('dsEpAudio').checked = false;
   if ($('dsEpTranslation')) $('dsEpTranslation').checked = false;
+  ['embedding','search','transcription'].forEach(ep => $('dsExt-'+ep).checked=false);
   $('dsAutoUpdate').checked = true;
   $('dsNotes').value = '';
   $('dsSecretBox').style.display = 'none';
@@ -9218,6 +10535,7 @@ async function editDownstream(id) {
   if ($('dsEpVideo')) $('dsEpVideo').checked = eps.indexOf('video') >= 0;
   if ($('dsEpAudio')) $('dsEpAudio').checked = eps.indexOf('audio') >= 0;
   if ($('dsEpTranslation')) $('dsEpTranslation').checked = eps.indexOf('translation') >= 0;
+  ['embedding','search','transcription'].forEach(ep => $('dsExt-'+ep).checked=eps.includes(ep));
   $('dsAutoUpdate').checked = res.auto_update !== false;
   $('dsNotes').value = res.notes || '';
   $('dsSecretBox').style.display = 'none';
@@ -9313,6 +10631,7 @@ async function saveDownstream() {
   if ($('dsEpVideo') && $('dsEpVideo').checked) endpoint_types.push('video');
   if ($('dsEpAudio') && $('dsEpAudio').checked) endpoint_types.push('audio');
   if ($('dsEpTranslation') && $('dsEpTranslation').checked) endpoint_types.push('translation');
+  ['embedding','search','transcription'].forEach(ep => { if ($('dsExt-'+ep).checked) endpoint_types.push(ep); });
   if (!endpoint_types.length) { showToast(_('routes.endpointRequired') || 'Select at least one endpoint type', 'error'); return; }
   var selected_models = Object.keys(_dsSelectedModels);
   var body = {
@@ -9450,13 +10769,17 @@ async function loadCheckinPage() {
   }
   _checkinData = {};
   renderCheckinTable();
+  if (typeof refreshBrowserCheckins === 'function') refreshBrowserCheckins();
   // Auto-load balances for vendors that have a token-bearing key
   var withToken = (_checkinVendors || []).filter(function(v) { return _vendorTokenKey(v); });
   for (var i = 0; i < withToken.length; i++) {
     loadVendorCheckinInfo(String(withToken[i].id));
+    loadVendorKeyCheckinStatuses(withToken[i]);
   }
   var btn = $('checkinAllBtn');
   if (btn) btn.style.display = withToken.length ? '' : 'none';
+  var browserBtn = $('browserCheckinAllBtn');
+  if (browserBtn) browserBtn.style.display = _checkinVendors.some(vendorSupportsBrowserCheckin) ? '' : 'none';
 }
 
 // Returns a key to use for the relay API path when the vendor has an account
@@ -9475,9 +10798,15 @@ function _vendorTokenKey(v) {
 }
 
 async function loadVendorCheckinInfo(vendorId) {
+  var observedDay = checkinToday();
   var v = (_checkinVendors || []).find(function(x) { return String(x.id) === String(vendorId); });
   if (!v) return;
   var tk = _vendorTokenKey(v);
+  if (v.checkin_enabled === false) {
+    _checkinData[String(vendorId)] = {balance: null, checkin: {__status: 'disabled'}, keyId: String(tk && tk.id || '')};
+    renderCheckinTable();
+    return;
+  }
   if (!tk) { renderCheckinTable(); return; }
   var info = {balance: null, checkin: {__status: 'unknown'}, keyId: String(tk.id)};
   try {
@@ -9485,6 +10814,7 @@ async function loadVendorCheckinInfo(vendorId) {
   } catch (e) {}
   try {
     var ci = await api('/api/vendors/' + vendorId + '/keys/' + tk.id + '/checkin-status');
+    ci.observed_date = ci.observed_date || observedDay;
     ci.__status = 'ready';
     if (ci.unsupported || ci.enabled === false) ci.__status = 'unsupported';
     else if (ci.needs_access_token) ci.__status = 'no_token';
@@ -9498,18 +10828,38 @@ async function loadVendorCheckinInfo(vendorId) {
   } catch (e) {
     info.checkin = {__status: 'unsupported', error: String(e && e.message || e)};
   }
+  if (info.checkin) info.checkin.observed_date = info.checkin.observed_date || observedDay;
   _checkinData[String(vendorId)] = info;
   renderCheckinTable();
 }
 
+async function loadVendorKeyCheckinStatuses(vendor) {
+  if (!vendor || vendor.checkin_enabled === false) return;
+  var keys = (vendor.keys || []).filter(function(key) { return !key.archived && key.enabled !== false && key.access_token_set; });
+  await Promise.all(keys.map(async function(key) {
+    var observedDay = checkinToday();
+    try {
+      var status = await api('/api/vendors/' + encodeURIComponent(vendor.id) + '/keys/' + encodeURIComponent(key.id) + '/checkin-status');
+      if (!status || status.error) return;
+      status.observed_date = status.observed_date || observedDay;
+      key.checkin_log = status.checkin_log || key.checkin_log || {};
+      key.checkin_last = status.checkin_last || key.checkin_last || '';
+      key.site_checkin_records = Array.isArray(status.records) ? status.records : (key.site_checkin_records || []);
+      key.checkin_status = status;
+    } catch (_) {}
+  }));
+  renderCheckinTable();
+}
+
 async function doVendorCheckin(vendorId, cell) {
+  var observedDay = checkinToday();
   var v = (_checkinVendors || []).find(function(x) { return String(x.id) === String(vendorId); });
   if (!v) return;
+  if (v.checkin_enabled === false) return;
   var tk = _vendorTokenKey(v);
   if (!tk) {
-    if (v.checkin_url) {
-      window.open(v.checkin_url, '_blank', 'noopener,noreferrer');
-      showToast(_('checkin.openedLink') || 'Opened check-in link', 'info');
+    if (vendorSupportsBrowserCheckin(v)) {
+      await startBrowserCheckin(vendorId);
     } else {
       showToast(_('checkin.needsToken') || 'This vendor has no access token', 'warning');
       if (!_checkinData[String(vendorId)]) _checkinData[String(vendorId)] = {};
@@ -9547,22 +10897,50 @@ async function doVendorCheckin(vendorId, cell) {
   }
   // Update status immediately + refresh from the site for authoritative state
   if (!_checkinData[String(vendorId)]) _checkinData[String(vendorId)] = {};
+  newStatus.observed_date = observedDay;
   _checkinData[String(vendorId)].checkin = newStatus;
   // Patch the local persisted record so the UI + Records count update at once
   try {
-    var _d = new Date().toISOString().slice(0, 10);
+    var _d = resp && resp.checkin_date || observedDay;
     if (!v.checkin_log) v.checkin_log = {};
     v.checkin_log[_d] = {
       status: (newStatus.__status === 'done' ? (newStatus.claimed ? 'success' : 'done') : newStatus.__status),
       reward: newStatus.quota_awarded != null ? newStatus.quota_awarded : null,
       error: newStatus.error || '',
       ts: new Date().toISOString(),
+      method: 'api',
     };
     if (newStatus.__status === 'done') v.checkin_last = _d;
   } catch (e) {}
   renderCheckinTable();
   // Re-pull the site's own check-in status + records (authoritative)
   try { await loadVendorCheckinInfo(vendorId); } catch (e) {}
+}
+
+async function doVendorKeyCheckin(vendorId, keyId, button) {
+  var vendor = (_checkinVendors || []).find(function(row) { return String(row.id) === String(vendorId); });
+  if (!vendor || vendor.checkin_enabled === false) return;
+  if (button) { button.disabled = true; button.dataset.oldLabel = button.textContent; button.textContent = '\u23F3'; }
+  try {
+    var result = await api('/api/vendors/' + encodeURIComponent(vendorId) + '/keys/' + encodeURIComponent(keyId) + '/checkin', {
+      method: 'POST', body: JSON.stringify({})
+    });
+    if (!result || result.error) throw new Error(result && result.error || 'checkin_failed');
+    var key = (vendor.keys || []).find(function(item) { return String(item.id) === String(keyId); });
+    if (key) {
+      key.checkin_log = result.checkin_log || key.checkin_log || {};
+      key.checkin_last = result.checkin_date || key.checkin_last || '';
+    }
+    showToast(result.claimed ? (_('checkin.success') || 'Check-in success!') : (result.checkin_date ? (_('checkin.done') || 'Already checked in today') : (_('checkin.notAvailable') || 'Check-in not available')), result.claimed ? 'success' : 'info');
+  } catch (error) {
+    showToast(String(error.message || error), 'error');
+  } finally {
+    renderCheckinTable();
+  }
+}
+
+function startVendorKeyBrowserCheckin(vendorId, keyId) {
+  return startBrowserCheckin(vendorId, keyId);
 }
 
 async function checkinAllRelay() {
@@ -9575,6 +10953,7 @@ async function checkinAllRelay() {
     var v = list[i];
     var vid = String(v.id);
     var tk = _vendorTokenKey(v);
+    var observedDay = checkinToday();
     if (!_checkinData[vid]) _checkinData[vid] = {};
     _checkinData[vid].checkin = {__status: 'running'};
     renderCheckinTable();
@@ -9603,6 +10982,7 @@ async function checkinAllRelay() {
       _checkinData[vid].checkin = {__status: 'failed', error: String(e && e.message || e)};
       failed++;
     }
+    _checkinData[vid].checkin.observed_date = observedDay;
     renderCheckinTable();
     await new Promise(function(r) { setTimeout(r, 400); });
   }
@@ -9687,18 +11067,27 @@ function renderCheckinTable() {
   if (!body) return;
   var vid = ($('checkinVendorFilter') && $('checkinVendorFilter').value) || '';
   var support = ($('checkinSupportFilter') && $('checkinSupportFilter').value) || 'all';
+  var browserSupport = ($('browserCheckinFilter') && $('browserCheckinFilter').value) || 'all';
   var vtype = ($('checkinTypeFilter') && $('checkinTypeFilter').value) || '';
   var hideDone = !!($('checkinHideDone') && $('checkinHideDone').checked);
   var availF = ($('checkinAvailFilter') && $('checkinAvailFilter').value) || 'all';
   var statusF = ($('checkinStatusFilter') && $('checkinStatusFilter').value) || '';
+  var today = checkinToday();
 
   var rows = (_checkinVendors || []).filter(function(v) {
     if (vid && String(v.id) !== String(vid)) return false;
     if (vtype && (v.vtype || '') !== vtype) return false;
+    var checkinEnabled = v.checkin_enabled !== false;
+    var browserEnabled = vendorSupportsBrowserCheckin(v);
+    if (!checkinEnabled && browserSupport === 'no') {
+      // A disabled main check-in switch deliberately makes browser check-in unavailable.
+    }
+    if (browserSupport === 'yes' && !browserEnabled) return false;
+    if (browserSupport === 'no' && browserEnabled) return false;
     var tk = _vendorTokenKey(v);
-    if (support === 'token' && !tk) return false;
-    if (support === 'url' && !v.checkin_url) return false;
-    if (support === 'no' && tk) return false;
+    if (support === 'token' && (!tk || !checkinEnabled)) return false;
+    if (support === 'url' && (!v.checkin_url || !checkinEnabled)) return false;
+    if (support === 'no' && tk && checkinEnabled) return false;
     // Availability filter
     if (availF !== 'all') {
       var av = v.availability || {};
@@ -9708,11 +11097,9 @@ function renderCheckinTable() {
     // Status filter
     if (statusF && (v.status || 'normal') !== statusF) return false;
     // Hide vendors already checked in today
-    if (hideDone && tk) {
-      var _d = new Date().toISOString().slice(0, 10);
+    if (hideDone) {
       var info = _checkinData[String(v.id)];
-      var _st = info && info.checkin && info.checkin.__status;
-      if (v.checkin_last === _d || _st === 'done') return false;
+      if (vendorCheckedInToday(v, today)) return false;
     }
     return true;
   });
@@ -9722,7 +11109,7 @@ function renderCheckinTable() {
   // (automatic check-in) or a check-in URL (manual link). Counting only tokens
   // made url-only vendors read as "not supported" right next to an Open link
   // button.
-  var supportedCount = rows.filter(function(v) { return !!(_vendorTokenKey(v) || v.checkin_url); }).length;
+    var supportedCount = rows.filter(function(v) { return v.checkin_enabled !== false && !!(_vendorTokenKey(v) || v.checkin_url); }).length;
   var sum = $('checkinSummary');
   if (sum) {
     sum.textContent = (_('checkin.summary') || '{total} vendors \u00b7 {token} can check in')
@@ -9739,7 +11126,7 @@ function renderCheckinTable() {
   }
 
   pagerRegister('checkin', renderCheckinTable);
-  pagerSignature('checkin', [vid, support, vtype, hideDone ? 1 : 0, availF, statusF].join('|'));
+  pagerSignature('checkin', [vid, support, browserSupport, vtype, hideDone ? 1 : 0, availF, statusF].join('|'));
   var page = pagerSlice('checkin', rows);
   setPager('checkin', body, page);
 
@@ -9751,6 +11138,7 @@ function renderCheckinTable() {
 
     // Balance cell (account-level)
     var info = _checkinData[vid];
+    if (info && info.checkin && info.checkin.observed_date !== today) info = Object.assign({}, info, {checkin: null});
     var balHtml;
     if (!tk) {
       balHtml = '<span class="muted">\u2014</span>';
@@ -9762,7 +11150,7 @@ function renderCheckinTable() {
 
     // Check-in status cell — live status is authoritative
     var statusHtml;
-    var _today = new Date().toISOString().slice(0, 10);
+    var _today = today;
     var todayRec = (v.checkin_log && v.checkin_log[_today]) || null;   // local persisted today
     var st = (info && info.checkin && info.checkin.__status) || (tk ? 'ready' : 'unsupported');
     var rewardVal = (info && info.checkin && info.checkin.quota_awarded != null)
@@ -9778,7 +11166,14 @@ function renderCheckinTable() {
     var rewardUsd = (rewardVal != null && qpu > 0) ? (rewardVal / qpu) : null;
     var failReason = (info && info.checkin && info.checkin.error) || (todayRec ? todayRec.error : '') || '';
 
-    if (st === 'running') {
+    var browserJob = (window._browserCheckinJobs || {})[vid];
+    var browserStatus = browserJob && (browserJob.date === _today || browserCheckinActive(browserJob.status))
+      ? browserJob.status : '';
+    if (browserStatus) {
+      statusHtml = browserCheckinStatusHtml(browserJob);
+    } else if (todayRec && (todayRec.status === 'success' || todayRec.status === 'done')) {
+      statusHtml = '<span class="badge badge-ok">' + esc(_('checkin.statusDone')) + '</span>';
+    } else if (st === 'running') {
       statusHtml = '<span class="badge">\u23F3 ' + esc(_('checkin.running') || 'Signing in...') + '</span>';
     } else if (!tk) {
       statusHtml = v.checkin_url
@@ -9795,6 +11190,8 @@ function renderCheckinTable() {
     } else if (st === 'failed') {
       statusHtml = '<span class="badge badge-fail">' + esc(_('checkin.statusFailed') || 'Check-in failed') + '</span>'
         + (failReason ? '<div class="checkin-fail-reason">' + esc(failReason) + '</div>' : '');
+    } else if (st === 'disabled') {
+      statusHtml = '<span class="badge badge-muted">' + esc(_('checkin.disabled') || 'Check-in disabled') + '</span>';
     } else if (st === 'unsupported') {
       statusHtml = '<span class="badge badge-muted">' + esc(_('checkin.unsupported') || 'Not supported') + '</span>'
         + (failReason ? '<div class="form-hint" style="margin-top:4px;white-space:normal;overflow-wrap:anywhere">' + esc(failReason) + '</div>' : '');
@@ -9814,20 +11211,57 @@ function renderCheckinTable() {
       statusHtml = '<span class="muted">\u2014</span>';
     }
 
+    var browserStartError = typeof _browserCheckinStartErrors !== 'undefined' && _browserCheckinStartErrors[vid];
+    if (browserStartError) {
+      statusHtml += '<div class="checkin-fail-reason" role="status">' + esc(browserStartError.map(_).join(' ')) + '</div>';
+    }
+
     // Actions
     var actions = [];
     // Manual check-in (access_token based)
-    if (tk) {
+    if (tk && v.checkin_enabled !== false && !vendorCheckedInToday(v, today)) {
       actions.push('<button class="btn btn-sm btn-primary" onclick="doVendorCheckin(\'' + vidSafe + '\', this)">' + esc(_('checkin.run') || 'Check in') + '</button>');
+    }
+    var canBrowserCheckin = vendorSupportsBrowserCheckin(v)
+      && !vendorUnavailableForBrowserCheckin(v)
+      && !vendorCheckedInToday(v, today, tk && tk.id);
+    if (canBrowserCheckin) {
+      actions.push('<button class="btn btn-sm btn-primary" onclick="startBrowserCheckin(\'' + vidSafe + '\')">' + esc(_('checkin.browserRun')) + '</button>');
+    }
+    if (browserJob && browserCheckinActive(browserJob.status)) {
+      actions.push('<button class="btn btn-sm" onclick="cancelBrowserCheckin(\'' + esc(browserJob.id) + '\')">' + esc(_('checkin.browserCancel')) + '</button>');
     }
     // External check-in URL link (legacy)
     if (v.checkin_url) {
       var urlSafe = esc(v.checkin_url).replace(/'/g, "\\'");
       actions.push('<button class="btn btn-sm" onclick="window.open(\'' + urlSafe + '\', \'_blank\', \'noopener,noreferrer\')">' + esc(_('checkin.openUrl') || 'Open link') + '</button>');
     }
+    actions.push('<button class="btn btn-sm" data-checkin-setting="checkin_enabled" aria-pressed="' + (v.checkin_enabled !== false) + '" onclick="toggleVendorCheckinSetting(\'' + vidSafe + '\', \'checkin_enabled\', ' + (v.checkin_enabled === false ? 'true' : 'false') + ')">' + esc(_(v.checkin_enabled === false ? 'checkin.enable' : 'checkin.disable')) + '</button>');
+    if (vendorHasBrowserCheckinCapability(v)) {
+      actions.push('<button class="btn btn-sm" data-checkin-setting="browser_checkin_enabled" aria-pressed="' + (v.browser_checkin_enabled !== false && v.checkin_enabled !== false) + '" onclick="toggleVendorCheckinSetting(\'' + vidSafe + '\', \'browser_checkin_enabled\', ' + (v.browser_checkin_enabled === false || v.checkin_enabled === false ? 'true' : 'false') + ')">' + esc(_(v.browser_checkin_enabled !== false && v.checkin_enabled !== false ? 'checkin.browserDisable' : 'checkin.browserEnable')) + '</button>');
+    }
+    (v.keys || []).filter(function(key) { return !key.archived && key.enabled !== false; }).forEach(function(key) {
+      var keyIdSafe = esc(String(key.id)).replace(/'/g, "\\'");
+      var keyName = key.name || ('#' + keyIdSafe);
+      var record = (key.checkin_log || {})[today];
+      var doneToday = key.checkin_last === today || (record && ['success', 'done'].indexOf(record.status) !== -1);
+      var keyJob = (window._browserCheckinJobs || {})[vid + ':' + String(key.id)];
+      if (keyJob && keyJob.date !== today && !browserCheckinActive(keyJob.status)) keyJob = null;
+      var keyDoneToday = vendorCheckedInToday(v, today, key.id);
+      doneToday = doneToday || keyDoneToday;
+      var keyStatusText = !keyDoneToday && keyJob && !['success','done'].includes(keyJob.status)
+        ? _('checkin.browser.' + keyJob.status) || keyJob.status : '';
+      actions.push('<span class="checkin-account-actions" data-checkin-key="' + esc(String(key.id)) + '"><span class="badge ' + (doneToday || (keyJob && ['success','done'].indexOf(keyJob.status) !== -1) ? 'badge-ok' : '') + '">' + esc(keyName) + ((doneToday || (keyJob && ['success','done'].indexOf(keyJob.status) !== -1)) ? ' · ' + esc(_('checkin.statusDone') || 'Done') : (keyStatusText ? ' · ' + esc(keyStatusText) : '')) + '</span>');
+       if (key.access_token_set && v.checkin_enabled !== false && !keyDoneToday) actions.push('<button class="btn btn-sm" onclick="doVendorKeyCheckin(\'' + vidSafe + '\',\'' + keyIdSafe + '\',this)">' + esc(_('checkin.run') || 'Check in') + '</button>');
+      if (vendorSupportsBrowserCheckin(v) && !vendorUnavailableForBrowserCheckin(v)
+          && !vendorCheckedInToday(v, today, key.id)) {
+        actions.push('<button class="btn btn-sm" onclick="startVendorKeyBrowserCheckin(\'' + vidSafe + '\',\'' + keyIdSafe + '\')">' + esc(_('checkin.browserRun') || 'Browser check-in') + '</button>');
+      }
+      actions.push('</span>');
+    });
     // History
-    if (v.checkin_log && Object.keys(v.checkin_log).length) {
-      var hasRec = Object.keys(v.checkin_log).length;
+    var hasRec = checkinHistoryRows(v).length;
+    if (hasRec) {
       actions.push('<button class="btn btn-sm" onclick="showCheckinHistory(\'' + vidSafe + '\')">' + esc(_('checkin.history') || 'Records') + ' (' + hasRec + ')</button>');
     }
     actions.push('<button class="btn btn-sm" onclick="editVendorById(\'' + vidSafe + '\')">' + esc(_('checkin.editVendor') || 'Edit vendor') + '</button>');
@@ -9841,7 +11275,7 @@ function renderCheckinTable() {
       + '<td><strong>' + esc(v.name || '') + '</strong> ' + tokenBadge + _availBadge(v) + _statusBadge(v) + '<div class="form-hint">' + esc(v.provider || '') + ' \u00b7 ' + keyCount + ' ' + (keyCount === 1 ? 'key' : 'keys') + '</div></td>'
       + '<td class="balance-cell-wrap">' + balHtml + '</td>'
       + '<td>' + statusHtml + '</td>'
-      + '<td class="actions-cell">' + actions.join('') + '</td>'
+      + '<td class="actions-cell"><div class="checkin-actions">' + actions.join('') + '</div></td>'
       + '</tr>';
   }).join('');
 
@@ -9856,6 +11290,11 @@ function renderCheckinTable() {
 }
 
 function editVendorById(vendorId) {
+  var vendor = (_checkinVendors || []).find(function(v) { return String(v.id) === String(vendorId); });
+  if (vendor) {
+    editVendor(vendor);
+    return;
+  }
   selectVendor(vendorId).then(function() { editVendor(); });
 }
 
@@ -10095,7 +11534,7 @@ function runCheckin(vendorId) {
     showToast(_('checkin.noUrl') || 'Check-in URL not set', 'error');
     return;
   }
-  window.open(url, '_blank', 'noopener,noreferrer');
+  startBrowserCheckin(vendorId);
 }
 
 function renderHealthKeys() {
@@ -10119,7 +11558,9 @@ function renderHealthKeys() {
   setPager('health', body, page);
   body.innerHTML = page.rows.map(function(r) {
     var st;
-    if (r.healthy === true) st = '<span class="badge badge-ok">' + esc(_('health.healthy') || 'Healthy') + '</span>';
+    if (r.skip_health_monitoring) {
+      st = '<span class="badge badge-ok" title="' + esc(_('keyModal.skipHealthHint') || 'Excluded from global health monitoring') + '">⏭ ' + esc(_('badge.skipHealth') || 'No health check') + '</span>';
+    } else if (r.healthy === true) st = '<span class="badge badge-ok">' + esc(_('health.healthy') || 'Healthy') + '</span>';
     else if (r.healthy === false) {
       var code = classifyHealthErrorCode(r.error || '', r.error_code);
       var label = healthErrorLabel(code);
@@ -10130,7 +11571,7 @@ function renderHealthKeys() {
       st = '<span class="badge badge-fail" title="' + esc(tip) + '">' + esc(label) + '</span>';
     } else st = '<span class="badge">' + esc(_('health.notChecked') || 'Not checked') + '</span>';
     if (r.enabled === false) st += ' <span class="badge badge-readonly">' + esc(_('badge.disabled') || 'Disabled') + '</span>';
-    var lat = r.latency_ms != null && r.healthy != null ? fmtLatency(r.latency_ms) : '—';
+    var lat = r.latency_ms != null && r.healthy != null && !r.skip_health_monitoring ? fmtLatency(r.latency_ms) : '—';
     var vid = esc(String(r.vendor_id || '')).replace(/'/g, "\\'");
     var kid = esc(String(r.key_id || '')).replace(/'/g, "\\'");
     return '<tr>' +
@@ -10515,8 +11956,10 @@ async function maybeShowOnboarding() {
     var skipped = false;
     try { skipped = localStorage.getItem('aiswitch_onboarding_skip') === '1'; } catch (e) {}
     var s = await api('/api/settings');
-    var v = await api('/api/vendors');
-    var n = ((v && v.vendors) || []).length;
+    if (!s || s.error || s.onboarding_done || skipped) return;
+    var v = await api('/api/vendors/summary');
+    if (!v.vendors) return;
+    var n = v.vendors.length;
     // first-run modal only when empty + not done
     if (s && !s.error && !s.onboarding_done && n === 0 && !skipped) {
       showOnboarding(true);
@@ -10842,6 +12285,16 @@ async function maybeShowDataRecovery() {
   } catch (e) {}
 }
 
+// Chat is loaded before boot so #chat works on the first navigation.
+</script>
+<script src="/static/vendor/markdown-it/markdown-it.min.js"></script>
+<script src="/static/prompt-center.js?v=20261121"></script>
+<script src="/static/chat-format.js?v=20261121"></script>
+<script src="/static/chat.js?v=20261125-monitor1"></script>
+<script src="/static/gateway.js?v=20261117"></script>
+<script src="/static/browser-checkin.js?v=20261203-history1"></script>
+<script src="/static/desktop-imports.js?v=20261203-1"></script>
+<script>
 (async function boot() {
   await checkAuthOnBoot();
   _restoreSidebar();

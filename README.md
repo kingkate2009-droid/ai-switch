@@ -1,408 +1,265 @@
 <p align="center">
-  <a href="README-zh_CN.md">简体中文</a> •
-  <a href="README-zh_TW.md">繁體中文</a> •
+  <a href="README-zh_CN.md">简体中文</a> ·
+  <a href="README-zh_TW.md">繁體中文</a> ·
   <a href="README.md">English</a>
 </p>
 
 <h1 align="center">AI Switch</h1>
-
+<p align="center"><strong>Your local control center for AI keys, coding tools and model routing.</strong></p>
 <p align="center">
-  <strong>Local AI API Key hub — change once, every tool works</strong>
-</p>
-
-<p align="center">
-  <a href="https://github.com/kingkate2009-droid/ai-switch/releases"><img alt="release" src="https://img.shields.io/github/v/release/kingkate2009-droid/ai-switch?include_prereleases"></a>
-  <a href="https://github.com/kingkate2009-droid/ai-switch/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/kingkate2009-droid/ai-switch?style=social"></a>
+  <a href="https://github.com/kingkate2009-droid/ai-switch/releases"><img alt="release" src="https://img.shields.io/github/v/release/kingkate2009-droid/ai-switch"></a>
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-Apache%202.0-blue.svg"></a>
-  <img alt="python" src="https://img.shields.io/badge/python-3.9%2B-blue">
+  <img alt="Python" src="https://img.shields.io/badge/python-3.11%2B-blue">
 </p>
 
-<p align="center">
-  <a href="#why">Why</a> ·
-  <a href="#screenshots">Screenshots</a> ·
-  <a href="#quick-start">Quick Start</a> ·
-  <a href="#what-it-does">What it does</a> ·
-  <a href="#docs">Docs</a> ·
-  <a href="#supported-backends">Backends</a> ·
-  <a href="#license">License</a>
-</p>
+Manage vendor credentials once, preview configuration changes, and connect compatible installed tools directly or through a scoped local gateway. Try models in the built-in chat, inspect observable sessions and background jobs, and distinguish reported usage costs from estimates.
 
----
+**Local-first, not a hosted key service.** Application state stays on your machine. Probes, generation, quota checks, configured notifications and browser check-in can contact external services; use them deliberately.
 
-## Why
+[Quick start](#quick-start) · [Features](#features) · [Supported tools](#supported-tools) · [Screenshots](#screenshots) · [Security](#security-and-data) · [Docs](#documentation)
 
-If you juggle **relay / multi-vendor API keys** across **OpenClaw, OpenCode, Codex CLI, Claude Code**… you already know the pain:
+## What's new in v2.6.0
 
-| Pain | Without AI Switch | With AI Switch |
-|------|-------------------|----------------|
-| Rotate one key | Edit 5 config files by hand | Change once → push to installed tools |
-| Bad key | Tool hangs / weird 401s | Health check → strip from backends |
-| Wrong write | Silent overwrite | **Sync preview** · uninstalled = no write |
-| Onboarding | “Where do I put the key?” | **3-minute path**: add → check → push → test |
+- **Cherry Studio and Cindy provider import:** official user-confirmed deep links; Cindy also supports complete JSON exports. No private client database writes or automatic sync.
+- **Smart gateway:** model groups and independent client model IDs, priority/round-robin/sticky routing, pre-output fallback, protocol conversion and redacted request traces.
+- **Chat and media:** searchable targets, streaming text, attachments and local document extraction, Markdown/tool-call cards, sandboxed HTML/SVG previews, history export/restore and recoverable video-task references.
+- **Monitoring center:** backend inventory, browser-chat lifecycle, supported native OpenCode/Codex sessions, external Agent heartbeats and cooperative commands.
+- **Usage and pricing:** incremental Codex usage import, editable model-price catalog, reported/estimated/unknown cost sources and explicit unpriced-cache totals.
+- **Browser check-in:** Chrome extension reusing your existing profile, serial batches, per-day history, timezone-aware rollover, bounded waits and persisted click guards.
 
-**Positioning:** a local **Key hub** (manage · probe · push) — not another chat client.
+See the [release notes](docs/release-notes-2.6.0.md) for upgrade advice and verification boundaries.
 
-> One key change. Every installed tool updates. Broken keys don’t take your stack down.
+## Quick start
 
----
+### Download a desktop package
 
-## Screenshots
+Get the matching archive from [Releases](https://github.com/kingkate2009-droid/ai-switch/releases), extract it, and launch `ai-switch`, `start.sh` or `start.bat`. Open **http://127.0.0.1:8787**.
 
-> All screenshots use an isolated demo instance with **fictional data** — no real vendors, keys, accounts or usage.
+| Platform | Package |
+| --- | --- |
+| Windows x64 | `ai-switch-<version>-windows-amd64.zip` |
+| macOS Apple Silicon | `ai-switch-<version>-macos-arm64.tar.gz` |
+| Linux x64 | `ai-switch-<version>-linux-amd64.tar.gz` |
 
-<p align="center">
-  <img src="docs/screenshots/01-dashboard.png" alt="Dashboard" width="820"><br>
-  <sub><b>Dashboard</b> — vendor / key / health counters, today's calls and spend, the single next action to take, and recent audit activity.</sub>
-</p>
+Current automated builds target these three platforms. For macOS Intel, use the source installation or build locally; do not assume every release includes an Intel binary. Browser check-in requires the separately loaded [Chrome extension](browser-extension/README.md).
 
-<p align="center">
-  <img src="docs/screenshots/02-vendors.png" alt="Vendors" width="390">
-  &nbsp;
-  <img src="docs/screenshots/03-backends.png" alt="Backends" width="390">
-</p>
+### Run from source
 
-<p align="center">
-  <sub><b>Vendors</b> — tags, per-vendor key table with live status, model counts, balance and one-click actions.</sub><br>
-  <sub><b>Backends</b> — 19 supported engines with install / running state and per-engine sync config.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/04-models.png" alt="Models" width="390">
-  &nbsp;
-  <img src="docs/screenshots/05-quality.png" alt="Quality checks" width="390">
-</p>
-
-<p align="center">
-  <sub><b>Models</b> — every model discovered on your keys: blended price, endpoints, key / vendor counts, enabled ratio and locations.</sub><br>
-  <sub><b>Quality checks</b> — deterministic 4-prompt benchmarks with per-vendor scores and re-run controls.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/06-routes.png" alt="Routes" width="390">
-  &nbsp;
-  <img src="docs/screenshots/07-health.png" alt="Health monitor" width="390">
-</p>
-
-<p align="center">
-  <sub><b>Routes</b> — downstream OpenAI-compatible keys that aggregate healthy vendors, with auto or manual model selection.</sub><br>
-  <sub><b>Health</b> — scheduled monitoring, per-key status and latency, and a run history you can clear.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/08-stats.png" alt="Statistics" width="390">
-  &nbsp;
-  <img src="docs/screenshots/09-checkin.png" alt="Check-in" width="390">
-</p>
-
-<p align="center">
-  <sub><b>Statistics</b> — calls, success rate, tokens and cost, with daily trend, top models / vendors and the engine split.</sub><br>
-  <sub><b>Check-in</b> — vendors with a check-in URL or an access token; manual link vs automatic daily check-in.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/10-archived.png" alt="Archived" width="390">
-  &nbsp;
-  <img src="docs/screenshots/11-diagnostics.png" alt="Diagnostics" width="390">
-</p>
-
-<p align="center">
-  <sub><b>Archived</b> — archived vendors and single keys, hidden from every other view and excluded from checks, restorable in one click.</sub><br>
-  <sub><b>Diagnostics</b> — environment and backend JSON report plus the local audit log, for bug reports.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/screenshots/12-settings.png" alt="Settings" width="820"><br>
-  <sub><b>Settings</b> — health schedule and adaptive intervals, on-disk key encryption, local access token, and usage budgets.</sub>
-</p>
-
----
-
-## Quick Start
-
-**Easiest:** download a build from [Releases](https://github.com/kingkate2009-droid/ai-switch/releases)  
-(Windows / macOS Intel / Apple Silicon / Linux) → extract → run `ai-switch` / `start.bat` / `start.sh`  
-→ open **http://127.0.0.1:8787**
-
-**From source:**
+Use **Python 3.11+**; no frontend build is required.
 
 ```bash
 git clone https://github.com/kingkate2009-droid/ai-switch.git
 cd ai-switch
-pip install -r requirements.txt
-python3 run.py
-# → http://127.0.0.1:8787
+python3 -m venv .venv
+source .venv/bin/activate
+# Windows: .venv\Scripts\activate
+python -m pip install -r requirements.txt
+python run.py
 ```
 
-**npm (Node.js):**
+Optional local tools: **Poppler** (`pdfinfo`, `pdftotext`) for PDF extraction and **FFmpeg** (`ffprobe`) for video inspection. On macOS: `brew install poppler ffmpeg`; on Debian/Ubuntu: install `poppler-utils ffmpeg`. These executables are not bundled in the desktop binary.
+
+### Docker
+
+```bash
+git clone https://github.com/kingkate2009-droid/ai-switch.git
+cd ai-switch
+docker compose up -d --build
+docker compose logs
+```
+
+Compose publishes only `127.0.0.1:8787`. The container listens on `0.0.0.0`, so startup prints an access token; enter it on the login screen. The image includes Poppler and FFmpeg. Containers cannot automatically discover host-installed tools or reuse the host browser profile; the default OpenClaw mount is read-only, not a writable sync target.
+
+### npm / npx launcher
 
 ```bash
 npx github:kingkate2009-droid/ai-switch
-# → http://127.0.0.1:8787
-```
-
-Or install globally:
-
-```bash
+# Or install the launcher from GitHub:
 npm install -g github:kingkate2009-droid/ai-switch
 ai-switch
 ```
 
-**Docker:**
+The launcher still needs a compatible Python environment and application dependencies. This release does not imply publication to the npm registry.
+
+### First useful workflow
+
+1. Add a vendor and API key, or use batch import.
+2. Select a model and run a health check. **Probes may consume provider quota.**
+3. Open **Backends**, review installation status and the sync preview, then confirm the write.
+4. Choose the model in your tool or in **Chat** and send a test only when you are ready for a real request.
+
+For Cherry Studio/Cindy, choose **Import provider** in backend details instead of Sync. Review the credential-export warning, then confirm separately in the client. [Step-by-step guide](docs/quickstart.md).
+
+## Features
+
+### Keys, models and safe configuration
+
+- Multiple vendors and keys, provider presets and custom endpoints, tags, search, batch import/undo and archive/restore.
+- Per-model Chat Completions, Responses, Anthropic Messages and Gemini endpoint evidence; explicit protocol settings constrain sync rather than silently converting it.
+- Scheduled health monitoring with per-key opt-out. A skipped probe is not proof of model capability.
+- Automatic model inventory refresh, or a manual per-key model list for APIs without a discovery endpoint. Failed discovery retains the previous inventory; a successful empty list clears it.
+- Per-key display aliases preserve upstream model IDs. Backend header templates can be imported into vendor headers with explicit overwrite behavior.
+- Sync previews, installed-tool checks and ownership-aware merging where supported. Adapter behavior varies: review the [backend matrix](docs/backends.md) before enabling writes.
+
+### Smart downstream gateway
+
+Create a downstream key with an explicit allowed model scope, then build groups from eligible vendor/key/model members. A group's client model ID can differ from its management name; requests use the member's real upstream ID.
+
+- Priority, round-robin and explicit-session routing; cooldowns, Retry-After, attempt limits and a shared request deadline.
+- Chat Completions, Responses, Messages and Gemini entry points, with capability-aware cross-protocol conversion and explicit rejection of unsupported fields.
+- Failover before client output; no blind replay after output begins. Cross-protocol streams are buffered and reconstructed, not equivalent to native token streaming.
+- Recent redacted traces show actual routes, attempts, errors, usage and available cost estimates. Additional budget, metrics and routing policies are described in the gateway guide.
+- Supported tool adapters offer direct/gateway mode, credential-free previews and local restoration journals. Tool coverage and required metadata differ.
 
 ```bash
-docker compose up -d
-# → http://127.0.0.1:8787
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H 'Authorization: Bearer YOUR_DOWNSTREAM_KEY' \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"YOUR_GROUP_MODEL_ID","messages":[{"role":"user","content":"Hello"}],"stream":true}'
 ```
 
-The published port is bound to loopback only. Because the container itself
-listens on all interfaces, Docker runs print an **access token** on first start:
+This example sends a real request when used with configured credentials. Read [gateway setup, protocol limits and tool coverage](docs/smart-gateway.md).
+
+### Chat, attachments and prompt library
+
+- Streaming conversations with verified direct keys or eligible gateway groups; searchable vendor/key/model selectors and actual route attribution.
+- Text/code/image attachments and bounded local PDF/DOCX/XLSX text extraction. Extracted content is sent with the message; this is not offline model inference or OCR.
+- Capability-filtered image/video generation, audio input, transcription and speech paths. Provider support must be verified separately.
+- Markdown, separate tool-call cards and isolated HTML/SVG artifact previews. The web chat **does not execute model-requested tools**.
+- Browser-local history, manual export/restore, HTML/DOCX/PDF exports and original video-task lookup without creating a replacement task. Stopping local polling does not cancel provider billing.
+- A source-attributed prompt/quality library and **78 pinned upstream Skills**, including complete licensed packages. Installation is explicit; downloaded scripts are not executed by the web UI.
+
+[Chat behavior and limits](docs/chat.md) · [Skill sources and licensing](docs/original-skill-library.md).
+
+### Monitoring center
+
+See registered backend engines, observable background jobs, browser-chat lifecycle and supported local coding-client sessions. Vendor/key labels and status history appear in a filterable hierarchy without returning credential values.
+
+Native session collection currently targets **OpenCode and Codex**. Other engines show adapter status or unavailable session collection—not fabricated sessions. OpenCode instruction dispatch requires a compatible active local API; accepted is not completed. External Agents can report heartbeats and poll cooperative commands; AI Switch does not forcibly terminate arbitrary processes.
+
+[Monitoring API and collection boundaries](docs/monitoring-center.md).
+
+### Usage, cost and diagnostics
+
+- Import available local OpenClaw, OpenCode and Codex usage with deduplication; compare calls, tokens, models, vendors and engines over a date range.
+- Separate provider-reported cost, local estimates and historical unknown sources. **Unpriced cached tokens remain explicit; an estimated subtotal is not a bill.**
+- Edit per-model input/output prices with source metadata and JSON import/export. Reference rates, currency conversion and tier limitations affect estimates.
+- Deterministic quality diagnostics: Community (8 graded tasks), Quick (12) and Standard (44), with progress, cancellation and per-case evidence. These consume quota and are not an official leaderboard benchmark.
+- Optional budget/key/sync notifications via Feishu, Slack or generic webhooks; diagnostics and local audit logs for troubleshooting. Review exports before sharing.
+
+[Quality methodology](docs/model-quality.md) · [Storage reliability](docs/sqlite-storage.md).
+
+### Browser check-in
+
+Load `browser-extension/` as an unpacked extension at `chrome://extensions`, refresh AI Switch in Chrome, then use the extension popup to approve configured check-in sites. Chrome requires an explicit user permission grant.
+
+The extension opens task tabs in the same window/profile, reusing your existing login. It handles supported visible announcement/check-in controls, persists click guards, recognizes explicit already-checked-in states, and waits for manual login/CAPTCHA handling rather than bypassing it. Serial batch items have a five-minute deadline; status and failure reasons are saved by day using Asia/Shanghai dates.
+
+Only task-owned tabs are eligible for cleanup. Cancellation/timeout does not undo a submitted claim. Vendor/Key-level tracking is **not** a multi-login username/password account manager. Real-site behavior depends on the site and your installed extension version; local DOM tests do not establish universal site compatibility.
+
+[Extension installation and behavior](browser-extension/README.md).
+
+### Login accounts
+
+Login identities are separate from API keys. Supported adapters can import local credentials, query supported quotas and explicitly activate an account in a tool's credential store. Platform support, encryption and backup behavior vary.
+
+Pool eligibility, selection and rotation **previews** are available, but automatic OAuth-account gateway dispatch and automatic rotation are not enabled. A well-formed credential is not proof it is authorized for third-party gateway use. Respect provider terms and review [account support](docs/account-switching.md) and [OAuth contract boundaries](docs/account-oauth-gateway-contracts.md).
+
+## Supported tools
+
+The registry includes tools with different capabilities; registration does not mean every protocol, platform, native session collector or sync mode is supported.
+
+| Integration | Tools / behavior |
+| --- | --- |
+| Core coding tools | OpenClaw, OpenCode, Codex CLI, Claude Code |
+| CLI / IDE configuration adapters | Aider, Cline, Continue, Hermes, Qwen Code, Kimi Code, Goose, Grok CLI/Build, Copilot CLI, WorkBuddy Code CLI |
+| Additional model catalogs | Pi CLI, Oh My Pi, Factory Droid, Kilo CLI, Charm Crush |
+| Product-specific / limited adapters | TRAE Work, Antigravity, Cursor CLI, Devin, ZCode, DeepSeek Harness, DeepSeek TUI; see individual restrictions |
+| Manual desktop import | Cherry Studio and Cindy; skipped by automatic Sync |
+
+**Cherry Studio:** official `providers/api-keys` v1 import, one compatible protocol at a time; custom-header keys are excluded because this format cannot preserve those headers.
+
+**Cindy:** official `provider/import` v1, compatible endpoints, selected model IDs/aliases and custom headers; complete JSON fallback for payloads exceeding deep-link limits.
+
+Both export **plaintext credentials** (Base64 is not encryption) after explicit confirmation. They do not prove OS scheme registration or final import on a real client. [Desktop import details](docs/desktop-client-imports.md) · [Full backend matrix](docs/backends.md).
+
+## Screenshots
+
+These are earlier-version UI examples from an isolated demo with **fictional data**, not evidence of current real-provider or desktop-client acceptance. Newer features and layouts may differ.
+
+<p align="center"><img src="docs/screenshots/01-dashboard.png" alt="Demo dashboard" width="820"></p>
+<p align="center">
+  <img src="docs/screenshots/02-vendors.png" alt="Demo vendors and keys" width="390">
+  <img src="docs/screenshots/03-backends.png" alt="Demo backend configuration" width="390">
+</p>
+<p align="center">
+  <img src="docs/screenshots/06-routes.png" alt="Earlier downstream routing UI" width="390">
+  <img src="docs/screenshots/08-stats.png" alt="Demo usage statistics" width="390">
+</p>
+
+## Security and data
+
+- The default bind is **127.0.0.1:8787**. A routable bind requires a management token by default; a token explicitly saved in Settings also applies on loopback.
+- The management token and downstream gateway keys have different purposes. Do not expose the management UI to untrusted users. Use a protected network and HTTPS termination for remote access.
+- Primary configuration and KV state are in **`~/.ai-switch/ai-switch.db`**; protect the entire `~/.ai-switch/` directory, backups and client configurations as sensitive. Legacy JSON state may be migrated; back up before upgrading.
+- Optional at-rest encryption does not protect exported plaintext or credentials written into client-native configuration files. Chat histories/backups and desktop import links can contain private material.
+- **Known open security limitation:** the legacy provider-probe session disables TLS certificate verification ([issue #11](https://github.com/kingkate2009-droid/ai-switch/issues/11)). This release does not claim that issue is fixed. Avoid untrusted networks and assess this limitation before using sensitive keys.
+- Not every legacy adapter has atomic writes or uniform malformed-config handling; those open issues are not silently considered resolved by this release. Preview changes and keep client-config backups.
+- Generating, probing, refreshing quotas, opening check-in sites and sending notification webhooks can make external requests. Local test results are not provider certification.
 
 ```bash
-docker compose logs | grep -i "Access token"
+# Remote access: review network protection before binding beyond loopback.
+AI_SWITCH_HOST=0.0.0.0 python run.py
+# Inject a management token without placing it in a command-line argument:
+AI_SWITCH_ACCESS_TOKEN="$YOUR_MANAGEMENT_TOKEN" python run.py
+# Local inspection without starting the background scheduler:
+AI_SWITCH_NO_SCHEDULER=1 python run.py
 ```
 
----
+The scheduler switch affects that process only; it does not change saved monitoring settings. An occupied configured port causes startup to fail rather than choosing a different port.
 
-## Network access & the access token
+## Documentation
 
-AI Switch stores every API key you own, so how it is reachable matters.
+| Guide | Contents |
+| --- | --- |
+| [Quickstart](docs/quickstart.md) | Add, check, preview and sync |
+| [Backend differences](docs/backends.md) | Paths, protocols and product restrictions |
+| [Desktop imports](docs/desktop-client-imports.md) | Cherry Studio / Cindy formats and secrets |
+| [Smart gateway](docs/smart-gateway.md) | Routing, policies, protocol conversion and tool setup |
+| [Chat](docs/chat.md) | Attachments, media, history and recovery |
+| [Monitoring](docs/monitoring-center.md) | Sessions, background jobs and external Agent API |
+| [Accounts](docs/account-switching.md) | Credential adapters and preview-only account policies |
+| [Model quality](docs/model-quality.md) | Task suites, scoring, cost and limits |
+| [Model capabilities](docs/model-capabilities.md) | Declaration versus probe evidence |
+| [Compatibility matrix](docs/provider-compatibility-matrix.md) | Mock/loopback versus real-provider evidence |
+| [Header templates](docs/backend-request-headers.md) | Research sources and request-header handling |
+| [Skill library](docs/original-skill-library.md) | Pinned upstream packages and licenses |
+| [SQLite storage](docs/sqlite-storage.md) | Migration, concurrency and diagnostics |
+| [Codex troubleshooting](docs/troubleshoot-codex.md) | Responses, environment and models |
+| [Adapter contribution](docs/adapter-contribution.md) | Add an integration |
 
-| Bind address | Token | Why |
-|---|---|---|
-| `127.0.0.1` (default, source/npm) | not required | reachable only from this machine |
-| anything routable (`0.0.0.0`, a LAN / Tailscale IP) | **required** | anything that can reach the port could read your keys |
-
-When you bind to a routable address, AI Switch generates a token on first start,
-stores it with your data, and prints it:
-
-```
- Bound to 0.0.0.0:8787 — reachable from other machines on your network.
-   Access token: 9xK2…  
- Open http://0.0.0.0:8787 and paste it into the login screen.
-```
-
-Paste it into the login screen once — the browser session is remembered for 30
-days. The token is printed on every start, so a lost token just means reading
-the console again.
+## Development and verification
 
 ```bash
-AI_SWITCH_HOST=0.0.0.0 python3 app.py     # bind everywhere → token required
-AI_SWITCH_ACCESS_TOKEN=… python3 app.py   # inject a token (Docker secrets, systemd)
-AI_SWITCH_REQUIRE_AUTH=0 python3 app.py   # disable the token (not recommended)
+python -m pip install -r requirements-dev.txt
+# Node.js is required for JavaScript syntax checks.
+python scripts/check.py
+# Optional browser fixtures require Playwright and a browser; see requirements-browser.txt.
 ```
 
-A token you set yourself in **Settings → Access token** is always enforced, even
-on `127.0.0.1`. One consequence worth knowing if you mix Docker and source runs:
-both use `~/.ai-switch`, so a token generated by a container makes the local
-source run ask for it too — clear it in Settings when you no longer want that.
-
-Requires **Python 3.9+** for source/npm installs.
-
-**3-minute loop:** [docs/quickstart.md](docs/quickstart.md)
-
-1. Add vendor + key (or smart import)  
-2. Health check passes  
-3. Push to backends (**preview first**)  
-4. Send `hi` in OpenCode / Codex / Claude Code  
-
----
-
-## Notifications
-
-AI Switch only tells you something is wrong when you have the page open. Turn on
-**Settings → Notifications** and it will come find you instead — off by default,
-and nothing leaves your machine until you configure a channel.
-
-| Channel | What to paste |
-|---------|---------------|
-| **Feishu** | Custom bot webhook URL (`https://open.feishu.cn/open-apis/bot/v2/hook/…`) |
-| **Slack** | Incoming webhook URL (`https://hooks.slack.com/services/…`) |
-| **Generic** | Any endpoint that accepts a JSON `POST` |
-
-Four events, all on by default (uncheck the ones you don't want):
-
-| Event | Fires when |
-|-------|-----------|
-| `budget_exceeded` | Usage crosses 80% (warn) or 100% (critical) of a daily/monthly budget |
-| `key_failing` | A key crosses the consecutive-failure threshold during health checks |
-| `vendor_all_keys_failed` | Every enabled key of a vendor (2+) is failing — that vendor is unusable |
-| `sync_failed` | A backend could not be written during a push |
-
-Behaviour worth knowing:
-
-- **Released, not blocking.** Deliveries run on a background thread with an 8s
-  timeout, so a dead webhook can never stall a health check or a sync.
-- **Repeats are damped.** The same event is not re-sent within *minimum interval*
-  (default 60 min), and budget alerts fire at most once per day per level. A
-  permanently broken key reminds you periodically instead of every round.
-- **Quiet hours.** Set e.g. `23:00-08:00` (wrapping midnight is fine) to mute
-  everything except critical events. Leave it empty to always send.
-- **Budget alerts don't need health checks.** They are evaluated on their own
-  background timer, and also whenever the dashboard refreshes.
-- **Test it.** *Send test* delivers one message per configured channel and shows
-  the per-channel result. *Recent deliveries* lists what actually went out, with
-  the error text when a channel refused the message.
-- **Policies don't carry webhooks.** Webhook URLs stay out of exported/shareable
-  policy templates, since they are credentials.
-
-Generic webhooks receive:
-
-```json
-{
-  "source": "ai-switch",
-  "event": "key_failing",
-  "level": "warning",
-  "title": "Key failing: Deepseek / default",
-  "message": "3 consecutive failed health checks.",
-  "detail": {"vendor": "Deepseek", "key": "default", "fail_streak": 3, "last_error": "HTTP 401"},
-  "timestamp": "2026-10-27T07:51:31.250862+00:00"
-}
-```
-
----
-
-## Accounts & account switching
-
-AI Switch keeps **login identities** (OAuth / subscription logins) separate from
-API keys, and can *switch* which one a local tool is logged in as.
-
-- **Import** a login from the tool's own credential file, or **sign in** with a
-  browser OAuth flow.
-- **Check official quota** per account (Claude, Codex, …).
-- **Switch (换号)** — write a chosen account into the tool's credential store
-  (macOS Keychain, `~/.codex/auth.json`, an IDE's `state.vscdb`, …). The previous
-  credential is copied to `<file>.ai-switch.bak` first.
-
-Supported so far: **Claude Code, Codex / ChatGPT, Gemini CLI, Grok CLI**, with
-Kiro, Cursor, Windsurf, CodeBuddy, Qoder, Trae, Copilot, Antigravity and Zed
-following the same adapter contract.
-
-> Switching is an explicit action and is blocked in read-only mode.
-> Auto-rotation on quota exhaustion is planned and will be **opt-in, off by
-> default**. See [docs/account-switching.md](docs/account-switching.md).
-
----
-
-## What it does
-
-Only three outcomes matter day-to-day:
-
-1. **One place for keys** — vendors, tags, batch import, MetaAPI merge, dedupe  
-2. **Know what’s alive** — model-level endpoint detection, quality checks, readable errors, adaptive interval, **archive of dead keys**
-3. **Safe sync** — verified models only · preview · primary/backup failover · never write to uninstalled tools
-
-Also included when you need them: **vendor types (Public/Relay/Raw key)** with filtering in the model catalog & check-in, **archiving** (hide + exclude from health checks + restore), check-in URLs, budgets, **outbound notifications**, encrypted profile export, diagnostics pack, downstream routes, desktop packages.
-
-<details>
-<summary><strong>Feature list (expand)</strong></summary>
-
-- Multi-vendor + key table, search / tags / batch enable-disable-delete  
-- 26+ built-in providers + custom OpenAI-compatible endpoints  
-- Per-model endpoint detection (Chat, Responses, Messages, Gemini) with auto/manual selection
-- Vendor-grouped quality checks with per-vendor and per-model actions
-- **Vendor types (Public/Relay/Raw key) with filtering in catalog & check-in**
-- **Archive view: hide dead vendors/keys everywhere, exclude from health checks, restore anytime**
-- Health monitor (scheduled), auto-disable / primary-backup failover (optional)
-- **Outbound notifications** — Feishu / Slack / generic webhook for budget, key and sync failures
-- **Account switching (换号)** — import OAuth logins, check quota, write an account into the tool's own credential store
-- Sync to OpenClaw, OpenCode, Claude Code, Codex, Cline, Aider, Continue, …  
-- Batch / backup / MetaAPI import with undo  
-- Transactional SQLite state with one-time legacy JSON migration
-- npm/npx launcher in addition to source, Docker and desktop packages
-- Light/dark theme, EN / 简体 / 繁中  
-- Drop-in backend adapters ([contribution guide](docs/adapter-contribution.md))
-
-</details>
-
----
-
-## Docs
-
-| Doc | For |
-|-----|-----|
-| [3-minute quickstart](docs/quickstart.md) | First run |
-| [Codex won’t connect](docs/troubleshoot-codex.md) | Responses / env / models |
-| [Backends](docs/backends.md) | What each engine supports |
-| [Volcengine Ark](docs/volcengine.md) | 火山方舟: four presets, which one to pick |
-| [free.ai](docs/freeai.md) | Non-OpenAI paths behind an OpenAI-shaped API |
-| [Account switching](docs/account-switching.md) | Manage logins & switch a tool's account |
-| [Adapter contribution](docs/adapter-contribution.md) | Add a backend |
-
-**Issues / help:** [open an issue](https://github.com/kingkate2009-droid/ai-switch/issues)
-
-- [#1 Install & start](https://github.com/kingkate2009-droid/ai-switch/issues/1)
-- [#2 Codex connectivity](https://github.com/kingkate2009-droid/ai-switch/issues/2)
-- [#3 Import & merge](https://github.com/kingkate2009-droid/ai-switch/issues/3)
-- Latest: [v2.5.0 Release](https://github.com/kingkate2009-droid/ai-switch/releases/tag/v2.5.0) · [notes](docs/release-notes-2.5.0.md)
-
----
-
-## Supported backends
-
-| Backend | Notes |
-|---------|--------|
-| OpenClaw | `openclaw.json`, auth profiles, models |
-| OpenCode | `auth.json`, `opencode.jsonc` |
-| Claude Code | `settings.json`, `~/.claude.json` |
-| Codex CLI | `auth.json`, `config.toml` + Responses health |
-| Cline / Aider / Continue.dev | IDE / CLI configs |
-| Hermes Agent, QwenCode, Kimi Code, TRAE Work | See [backends.md](docs/backends.md) |
-
-Status on the Backends page: **Not installed** · **Stopped (syncable)** · **Running** — uninstalled tools are never written.
-
-### Model endpoint types
-
-| Type | Examples |
-|------|----------|
-| `openai_chat` | OpenAI, DeepSeek, OpenRouter, Groq, Moonshot, Qwen, … |
-| `anthropic` | Anthropic-compatible |
-| `gemini` | Google Gemini |
-| `openai_responses` | Codex-oriented `/v1/responses` path |
-
-Endpoint support is detected per model. Automatic mode uses verified endpoints; manual mode lets you choose among detected formats. Backend sync only includes models with a recent successful health and endpoint check. Quality checks send four short requests per model and may consume provider quota.
-
----
-
-## Desktop packages
-
-| Platform | Asset pattern on Releases |
-|----------|---------------------------|
-| Windows x64 | `ai-switch-<ver>-windows-amd64.zip` |
-| macOS Intel | `ai-switch-<ver>-macos-amd64.tar.gz` |
-| macOS Apple Silicon | `ai-switch-<ver>-macos-arm64.tar.gz` |
-| Linux x64 | `ai-switch-<ver>-linux-amd64.tar.gz` |
+Tests redirect state into an isolated temporary home, block non-loopback network access, and use mocked/local upstreams. The check covers Python tests/compilation, a no-network provider validation plan, template JavaScript, CSS coverage and static JavaScript syntax. Browser-dependent tests may skip when their optional runtime is unavailable; a green check is not proof of real-client or paid-provider validation.
 
 ```bash
-# Local package
+# Produce a plan only: no key loading or real model request.
+python scripts/provider_matrix_plan.py --provider openai --model YOUR_MODEL --operations chat,stream
+# Build a desktop package for the current host platform:
 bash scripts/build_package.sh
-# Multi-platform release via CI
-./release.sh v2.4.0
 ```
 
----
+**Stack:** Python + Flask · vanilla JavaScript · SQLite · pluggable adapters.
 
-## Configuration & security
+## Community and license
 
-| Item | Path |
-|------|------|
-| Data | `~/.ai-switch/ai-switch.db` |
-| Usage | `~/.ai-switch/usage.json` |
-| Port | `8787` (`AI_SWITCH_PORT`) |
+[Releases](https://github.com/kingkate2009-droid/ai-switch/releases) · [Report an issue](https://github.com/kingkate2009-droid/ai-switch/issues) · [Linux.do](https://linux.do/)
 
-Existing `data.json` state is imported once; legacy files are retained with a `.legacy` suffix for rollback. The configured port is fixed: startup exits with a clear error if the port is occupied.
-
-> **Keys live only under `~/.ai-switch/`.** Never commit that directory. Optional access token in Settings for LAN exposure.
-
-**Stack:** Python + Flask · vanilla JS · SQLite storage · pluggable adapters · Apache 2.0
-
----
-
-## Links
-
-- [Releases](https://github.com/kingkate2009-droid/ai-switch/releases)  
-- [Issues](https://github.com/kingkate2009-droid/ai-switch/issues)  
-- [Linux.do](https://linux.do/) — community discussion  
-
-## License
-
-Apache 2.0
+AI Switch is licensed under [Apache 2.0](LICENSE). Bundled third-party packages retain their own licenses and attribution.

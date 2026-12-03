@@ -196,6 +196,8 @@ def _removal_adapters(vendor: dict, key: dict) -> list[BackendAdapter]:
             config = get_backend_config(adapter.name) or {}
             if config.get("disabled"):
                 continue
+            if (config.get('gateway_sync') or {}).get('mode') == 'gateway':
+                continue
             try:
                 if not adapter.is_installed():
                     continue
@@ -254,8 +256,10 @@ def preview_push_all() -> dict:
     for a per-key list (rows are backends, not keys).
     """
     from core.data import get_backend_config, get_vendors, list_model_ids
-    from core.health_checker import _load_cache, _lock, _parse_iso, get_all_health_status
-    from core.endpoints import model_is_verified_usable
+    from core.health_checker import (
+        _load_cache, _lock, _parse_iso, get_all_health_status,
+        is_key_backend_syncable,
+    )
     from datetime import datetime, timezone, timedelta
 
     health = {}
@@ -269,7 +273,7 @@ def preview_push_all() -> dict:
         cache = dict(_load_cache() or {})
 
     vendors = get_vendors()
-    total_keys = enabled_keys = healthy_keys = syncable_keys = 0
+    total_keys = enabled_keys = healthy_keys = syncable_keys = stale_keys = 0
     syncable_samples = []
     now = datetime.now(timezone.utc)
     for v in vendors:
@@ -282,18 +286,16 @@ def preview_push_all() -> dict:
             h = cache.get(f"{vid}:{k.get('id')}") or health.get(f"{vid}:{k.get('id')}") or {}
             if h.get("healthy") is True:
                 healthy_keys += 1
-            # Inline syncable check without reloading the cache file
-            if h.get("healthy") is not True:
-                continue
-            checked = _parse_iso(h.get("checked_at") or "")
-            if checked is None:
-                continue
-            if checked.tzinfo is None:
-                checked = checked.replace(tzinfo=timezone.utc)
-            if now - checked > timedelta(hours=24):
-                continue
+                checked = _parse_iso(h.get("checked_at") or "")
+                if checked is not None:
+                    if checked.tzinfo is None:
+                        checked = checked.replace(tzinfo=timezone.utc)
+                    if now - checked > timedelta(hours=24):
+                        stale_keys += 1
+            # Same predicate the push uses (no age cutoff: pushes are explicit
+            # user actions and use the latest known verdict).
             try:
-                usable = any(model_is_verified_usable(k, mid) for mid in list_model_ids(k)[:20])
+                usable = is_key_backend_syncable(vid, k, cache=cache, max_age_hours=None)
             except Exception:
                 usable = False
             if not usable:
@@ -338,13 +340,18 @@ def preview_push_all() -> dict:
         reason = ""
         if not byok:
             action = "skip"
-            reason = "readonly"
+            reason = "manual_import" if adapter.supports_provider_import else "readonly"
         elif disabled:
             action = "skip"
             reason = "disabled"
         elif not installed:
             action = "skip"
             reason = "not_installed"
+
+        from core.gateway_sync import preview as gateway_preview
+        gateway_plan = gateway_preview(name, cfg)
+        if action == 'write' and not gateway_plan['valid']:
+            action, reason = 'skip', gateway_plan.get('error')
 
         if action == "write":
             will_write += 1
@@ -362,6 +369,7 @@ def preview_push_all() -> dict:
             "last_sync": cfg.get("last_sync") or None,
             # Per-backend filtering (should_sync) is expensive; show pool size instead.
             "key_count": syncable_keys if action == "write" else 0,
+            "gateway_sync": gateway_plan,
         })
     items.sort(key=lambda x: (0 if x.get("action") == "write" else 1, str(x.get("display_name") or "").lower()))
     return {
@@ -373,6 +381,7 @@ def preview_push_all() -> dict:
             "total": total_keys,
             "enabled": enabled_keys,
             "healthy": healthy_keys,
+            "stale": stale_keys,
             "syncable": syncable_keys,
             "samples": syncable_samples,
         },
@@ -385,6 +394,8 @@ def _run_adapter_reconcile(
     timeout_seconds: float = 90.0,
     vendor_ids=None,
     key_ids=None,
+    force_keys=None,
+    force_vendors=None,
 ):
     """Run one adapter.reconcile with a wall-clock timeout (thread + join)."""
     box: dict = {"runtime": None, "error": None}
@@ -392,10 +403,16 @@ def _run_adapter_reconcile(
     def _target() -> None:
         prev_vendor_scope = getattr(_tls, "vendor_ids", None)
         prev_key_scope = getattr(_tls, "key_ids", None)
+        prev_force_keys = getattr(_tls, "force_keys", None)
+        prev_force_vendors = getattr(_tls, "force_vendors", None)
         vendor_scope = {str(v) for v in (vendor_ids or []) if v}
         key_scope = {str(k) for k in (key_ids or []) if k}
         _tls.vendor_ids = vendor_scope or None
         _tls.key_ids = key_scope or None
+        # Explicit per-key/vendor sync intent: bypass health verdicts for these
+        # keys inside the adapter thread.
+        _tls.force_keys = set(force_keys) if force_keys else None
+        _tls.force_vendors = set(force_vendors) if force_vendors else None
         try:
             box["runtime"] = adapter.reconcile()
         except Exception as exc:
@@ -411,6 +428,16 @@ def _run_adapter_reconcile(
                     delattr(_tls, "key_ids")
             else:
                 _tls.key_ids = prev_key_scope
+            if prev_force_keys is None:
+                if hasattr(_tls, "force_keys"):
+                    delattr(_tls, "force_keys")
+            else:
+                _tls.force_keys = prev_force_keys
+            if prev_force_vendors is None:
+                if hasattr(_tls, "force_vendors"):
+                    delattr(_tls, "force_vendors")
+            else:
+                _tls.force_vendors = prev_force_vendors
 
     t = threading.Thread(target=_target, name=f"reconcile-{adapter.name}", daemon=True)
     t.start()
@@ -422,7 +449,7 @@ def _run_adapter_reconcile(
     return box["runtime"]
 
 
-def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_ids=None, model_ids=None, progress_callback=None) -> dict:
+def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_ids=None, model_ids=None, progress_callback=None, stats: dict = None, force: bool = False) -> dict:
     """Push system keys to backends. Returns per-backend result summary.
 
     Each installed backend is bounded by ``timeout_per_backend`` so one slow
@@ -441,6 +468,11 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
     rebuild full provider configs.
     ``progress_callback``: ``fn(done, total, name, result)`` invoked after each
     backend finishes, so a UI can surface live per-backend progress.
+    ``stats``: optional dict filled with ``keys_total`` / ``keys_syncable`` so
+    callers can tell the user how many keys were actually eligible.
+    ``force``: the caller (a UI button) explicitly asked for these keys to be
+    written now. Keys in ``key_ids`` / ``vendor_ids`` skip health verdicts
+    entirely; the reconcile is still a full rewrite for safety.
     """
     import logging as _logging
     total = len(_adapters)
@@ -457,6 +489,12 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
         prev_vendor_scope = getattr(_tls, "vendor_ids", None)
         prev_key_scope = getattr(_tls, "key_ids", None)
         prev_model_scope = getattr(_tls, "model_ids", None)
+        prev_force_keys = getattr(_tls, "force_keys", None)
+        prev_force_vendors = getattr(_tls, "force_vendors", None)
+        # Capture the requested scope before promotion: the intent still has to
+        # survive so those keys can bypass health verdicts.
+        requested_keys = {str(k) for k in (key_ids or []) if k}
+        requested_vendors = {str(v) for v in (vendor_ids or []) if v}
         vendor_ids, key_ids, model_ids = normalize_push_scope(vendor_ids, key_ids, model_ids)
         ids = [str(v) for v in (vendor_ids or []) if v]
         kid_list = [str(k) for k in (key_ids or []) if k]
@@ -464,13 +502,66 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
         _tls.vendor_ids = set(ids) if ids else None
         _tls.key_ids = set(kid_list) if kid_list else None
         _tls.model_ids = set(model_list) if model_list else None
+        _tls.force_keys = requested_keys if (force and requested_keys) else None
+        # A forced vendor push bypasses health for every key of that vendor.
+        _tls.force_vendors = requested_vendors if (force and requested_vendors) else None
         try:
             # Fresh health snapshot shared by all adapters this round
             invalidate_health_cache_snapshot()
             health_snap = get_health_cache_snapshot(max_age=0)
+            # The syncable-key list is identical for every adapter in this
+            # round; compute it once instead of once per vendor per adapter.
+            from backends.base import begin_syncable_round, end_syncable_round
+            begin_syncable_round()
+            if stats is not None:
+                try:
+                    from backends.base import _round_syncable_pairs
+                    from core.data import get_vendors as _gv, get_enabled_models as _gem
+                    vendors_now = _gv()
+                    stats["keys_total"] = sum(len(v.get("keys") or []) for v in vendors_now)
+                    stats["keys_syncable"] = len(_round_syncable_pairs() or [])
+                    # Enabled keys with no model inventory cannot produce an
+                    # engine entry anywhere; count them so a sync that "does
+                    # nothing" for one key can explain itself.
+                    stats["keys_no_models"] = sum(
+                        1
+                        for v in vendors_now
+                        for k in (v.get("keys") or [])
+                        if k.get("enabled", True) and k.get("api_key")
+                        and not _gem(k)
+                    )
+                except Exception:
+                    pass
             results = {}
             at = datetime.now(timezone.utc).isoformat()
             last_sync_by_name = {}
+
+            def _report(name: str, result: dict) -> None:
+                """Record one adapter's outcome and notify the progress callback.
+
+                Every adapter must go through here -- including the ones skipped
+                for being disabled / not installed. ``progress_callback`` is how
+                the SSE endpoint counts ``done``; skipping a backend used to
+                leave ``done`` permanently below ``total`` so the final ``done``
+                event was never emitted and the stream hung forever.
+                """
+                nonlocal reported
+                results[name] = result
+                reported += 1
+                last_sync_by_name[name] = {
+                    "at": at,
+                    "ok": bool(result.get("ok")),
+                    "skipped": bool(result.get("skipped")),
+                    "error": result.get("error"),
+                    "duration_ms": result.get("duration_ms"),
+                }
+                if progress_callback:
+                    try:
+                        progress_callback(reported, total, name, result)
+                    except Exception:
+                        pass
+
+            reported = 0
             for adapter in _adapters.values():
                 name = adapter.name
                 try:
@@ -485,16 +576,24 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
                     except Exception:
                         pass
                     cfg = get_backend_config(name)
+                    if adapter.supports_provider_import:
+                        _report(name, {"ok": False, "skipped": True, "error": "manual_import"})
+                        continue
                     if cfg.get("disabled"):
-                        results[name] = {"ok": False, "skipped": True, "error": "disabled"}
+                        _report(name, {"ok": False, "skipped": True, "error": "disabled"})
                         continue
                     try:
                         if not adapter.is_installed():
-                            results[name] = {"ok": False, "skipped": True, "error": "not installed"}
+                            _report(name, {"ok": False, "skipped": True, "error": "not installed"})
                             continue
                     except Exception:
                         # Fail closed: unknown install state must not write configs
-                        results[name] = {"ok": False, "skipped": True, "error": "install check failed"}
+                        _report(name, {"ok": False, "skipped": True, "error": "install check failed"})
+                        continue
+                    from core.gateway_sync import preview as gateway_preview
+                    gateway_plan = gateway_preview(name, cfg)
+                    if not gateway_plan['valid']:
+                        _report(name, {'ok': False, 'skipped': True, 'error': gateway_plan['error']})
                         continue
                     # Slow writers get a higher budget; still fail closed on hang.
                     budget = float(timeout_per_backend or 120.0)
@@ -506,9 +605,14 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
                         timeout_seconds=budget,
                         vendor_ids=ids,
                         key_ids=kid_list,
+                        force_keys=_tls.force_keys,
+                        force_vendors=_tls.force_vendors,
                     )
                     elapsed_ms = int((time.monotonic() - started) * 1000)
                     results[name] = {"ok": True, "skipped": False, "error": None, "duration_ms": elapsed_ms}
+                    if gateway_plan['mode'] == 'gateway':
+                        results[name].update(runtime_applied=False,
+                            runtime_message='Gateway config saved; reload the tool or start a new session')
                     if isinstance(runtime, dict):
                         results[name].update({
                             key: runtime[key]
@@ -527,18 +631,7 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
                     except Exception:
                         pass
                 r = results.get(name) or {}
-                last_sync_by_name[name] = {
-                    "at": at,
-                    "ok": bool(r.get("ok")),
-                    "skipped": bool(r.get("skipped")),
-                    "error": r.get("error"),
-                    "duration_ms": r.get("duration_ms"),
-                }
-                if progress_callback:
-                    try:
-                        progress_callback(sum(1 for _ in results), total, name, r)
-                    except Exception:
-                        pass
+                _report(name, r)
             # One DB write for all last_sync + last_push (was N full saves before)
             try:
                 data = _load_data()
@@ -554,6 +647,7 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
                     "ok": sum(1 for r in results.values() if r.get("ok")),
                     "fail": sum(1 for r in results.values() if not r.get("ok") and not r.get("skipped")),
                     "skipped": sum(1 for r in results.values() if r.get("skipped")),
+                    "keys": dict(stats or {}),
                 }
                 _save_data(data)
             except Exception as e:
@@ -599,3 +693,18 @@ def reconcile_all(*, timeout_per_backend: float = 120.0, vendor_ids=None, key_id
                     delattr(_tls, "model_ids")
             else:
                 _tls.model_ids = prev_model_scope
+            if prev_force_keys is None:
+                if hasattr(_tls, "force_keys"):
+                    delattr(_tls, "force_keys")
+            else:
+                _tls.force_keys = prev_force_keys
+            if prev_force_vendors is None:
+                if hasattr(_tls, "force_vendors"):
+                    delattr(_tls, "force_vendors")
+            else:
+                _tls.force_vendors = prev_force_vendors
+            try:
+                from backends.base import end_syncable_round
+                end_syncable_round()
+            except Exception:
+                pass

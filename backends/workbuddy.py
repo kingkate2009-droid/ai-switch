@@ -1,4 +1,4 @@
-"""WorkBuddy (Tencent) desktop app backend adapter.
+"""WorkBuddy (Tencent) desktop and Code CLI adapter.
 
 WorkBuddy stores custom models in ~/.codebuddy/models.json (legacy path
 that still works with current versions). Each model gets its own entry
@@ -74,14 +74,36 @@ class WorkBuddyAdapter(BackendAdapter):
     name = "workbuddy"
     display_name = "WorkBuddy"
 
+    @property
+    def _models_path(self) -> Path:
+        """The Code CLI user-level models file (not the desktop settings UI)."""
+        return _models_path()
+
+    def _load_models(self) -> dict:
+        p = self._models_path
+        if not p.exists():
+            return {}
+        try:
+            return json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception as e:
+            log.warning("workbuddy config parse failed: %s", e)
+            return {}
+
+    def _save_models(self, data: dict) -> None:
+        p = self._models_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+
     def on_key_added(self, vendor: dict, key: dict) -> None:
         if not self.should_sync(vendor, key):
             return
         if not key.get("api_key") or key.get("enabled") is False:
             return
-        data = _load()
+        data = self._load_models()
         self._upsert_models(data, vendor, key)
-        _save(data)
+        self._save_models(data)
 
     def on_key_updated(self, vendor: dict, key: dict) -> None:
         if key.get("enabled") is False or not key.get("api_key"):
@@ -93,16 +115,16 @@ class WorkBuddyAdapter(BackendAdapter):
         self.on_key_added(vendor, key)
 
     def on_key_removed(self, vendor: dict, key: dict) -> None:
-        data = _load()
+        data = self._load_models()
         self._remove_models(data, vendor, key)
-        _save(data)
+        self._save_models(data)
 
     def on_vendor_removed(self, vendor: dict) -> None:
-        data = _load()
+        data = self._load_models()
         if not isinstance(data.get("models"), list):
             return
         data["models"] = [m for m in data["models"] if m.get("providerId") != str(vendor.get("id"))]
-        _save(data)
+        self._save_models(data)
 
     def _upsert_models(self, data: dict, vendor: dict, key: dict) -> None:
         api_key = key.get("api_key", "")
@@ -118,12 +140,15 @@ class WorkBuddyAdapter(BackendAdapter):
         # Remove existing entries for this vendor+key
         self._remove_models(data, vendor, key)
         # Add one entry per enabled model
-        enabled = _list_enabled_models(key)
-        if not enabled:
-            enabled = ["default"]
+        models = data['models']
+        enabled = self.models_for_sync(vendor, key)
         for mid in enabled:
+            endpoint = self.selected_model_endpoint(vendor, key, mid)
             models.append({
-               "id": f"{provider_name}/{mid}",
+                "id": mid,
+                "vendor": vendor.get('name') or provider_name,
+                "url": base_url + ('/chat/completions' if endpoint == 'openai_chat' else ''),
+                **({'api': 'openai-responses'} if endpoint == 'openai_responses' else {}),
                 "provider": provider_name,
                 "providerId": vid,
                 "keyId": str(key.get("id") or ""),
@@ -140,11 +165,14 @@ class WorkBuddyAdapter(BackendAdapter):
             return
         vid = str(vendor.get("id") or "")
         kid = str(key.get("id") or "")
-        data["models"] = [m for m in models if str(m.get("providerId") or "") != vid or str(m.get("keyId") or "") != kid]
+        data["models"] = [m for m in models if not isinstance(m, dict) or str(m.get("providerId") or "") != vid or str(m.get("keyId") or "") != kid]
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         from core.data import get_vendors
-        data = _load()
+        data = self._load_models()
         models = data.get("models")
         if not isinstance(models, list):
             models = []
@@ -159,7 +187,13 @@ class WorkBuddyAdapter(BackendAdapter):
                     continue
                 desired.add((str(v.get("id") or ""), str(k.get("id") or "")))
         # Remove stale entries not in desired set
-        data["models"] = [m for m in models if (m.get("providerId"), m.get("keyId")) in desired]
+        # Official CLI entries do not use the legacy providerId/keyId fields.
+        # Only remove legacy entries that this adapter can positively identify;
+        # preserve user-managed CLI models and unrelated future fields.
+        data["models"] = [m for m in models
+                          if not isinstance(m, dict)
+                          or (not m.get("providerId") and not m.get("keyId"))
+                          or (m.get("providerId"), m.get("keyId")) in desired]
         # Upsert all desired
         for v in get_vendors():
             for k in v.get("keys") or []:
@@ -168,10 +202,10 @@ class WorkBuddyAdapter(BackendAdapter):
                 if not k.get("api_key") or k.get("enabled") is False:
                     continue
                 self._upsert_models(data, v, k)
-        _save(data)
+        self._save_models(data)
 
     def sync_from_backend(self) -> list[dict]:
-        data = _load()
+        data = self._load_models()
         models = data.get("models")
         if not isinstance(models, list):
             return []
@@ -210,12 +244,12 @@ class WorkBuddyAdapter(BackendAdapter):
     @property
     def config_files(self) -> list[dict]:
         return [
-            {"path": str(_models_path()), "label": "models.json", "type": "json"},
+            {"path": str(self._models_path), "label": "models.json", "type": "json"},
         ]
 
     def get_status(self) -> dict:
-        cfg_exists = _models_path().exists()
-        data = _load() if cfg_exists else {}
+        cfg_exists = self._models_path.exists()
+        data = json.loads(self._models_path.read_text(encoding="utf-8", errors="replace")) if cfg_exists else {}
         models = data.get("models") if isinstance(data.get("models"), list) else []
         count = len(models)
         home = Path.home()
@@ -225,7 +259,7 @@ class WorkBuddyAdapter(BackendAdapter):
             app_paths.append(local / "Programs" / "WorkBuddy" / "WorkBuddy.exe")
         det = detect_install(
             cli_commands=("workbuddy", "workbuddy.exe"),
-            config_files=[_models_path()],
+            config_files=[self._models_path],
             app_paths=app_paths,
             process_markers=["WorkBuddy", "WorkBuddy.exe"],
             treat_config_as_installed=True,

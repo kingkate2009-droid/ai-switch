@@ -70,6 +70,9 @@ class AiderAdapter(BackendAdapter):
         self._save_config(config)
 
     def reconcile(self) -> None:
+        from core.gateway_sync import reconcile as reconcile_gateway
+        if reconcile_gateway(self):
+            return
         config = self._load_config()
         if isinstance(config, dict) and "_raw" in config:
             return
@@ -89,8 +92,7 @@ class AiderAdapter(BackendAdapter):
             for k in v.get("keys") or []:
                 if not self.should_sync(v, k):
                     continue
-                from core.data import get_enabled_models
-                models = self.filter_model_ids(v, k, get_enabled_models(k))
+                models = self.models_for_sync(v, k)
                 if (k.get("models") or isinstance(k.get("sync_models"), list)) and not models:
                     continue
                 entry = f"{aider_prov}={k['api_key']}"
