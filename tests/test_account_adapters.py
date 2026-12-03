@@ -325,11 +325,10 @@ def test_zed_switch_is_macos_only():
 
 # ── cursor ─────────────────────────────────────────────────────────
 
-def test_cursor_plaintext_vscdb_roundtrip():
-    from core.account_adapters.base import app_support_dir
-
+def test_cursor_plaintext_vscdb_roundtrip(monkeypatch, tmp_path):
     adapter = get("cursor")
-    db_path = _make_vscdb(app_support_dir("Cursor") / "User" / "globalStorage" / "state.vscdb")
+    db_path = _make_vscdb(tmp_path / "Cursor" / "state.vscdb")
+    monkeypatch.setattr(adapter, "_db_path", lambda: db_path)
     db = StateVscdb(db_path)
     db.write("cursorAuth/accessToken", "c-old")
     db.write("cursorAuth/refreshToken", "cr-old")
@@ -353,11 +352,11 @@ def test_cursor_plaintext_vscdb_roundtrip():
     assert db.get("cursorAuth/cachedEmail") == "new@example.com"
     assert db.get("cursorAuth/stripeMembershipType") == "pro"
     assert db_path.with_name(db_path.name + ".ai-switch.bak").exists()
-    shutil.rmtree(_home() / "Library", ignore_errors=True)
 
 
-def test_cursor_missing_db_raises():
+def test_cursor_missing_db_raises(monkeypatch, tmp_path):
     adapter = get("cursor")
+    monkeypatch.setattr(adapter, "_db_path", lambda: tmp_path / "missing.vscdb")
     assert adapter.read() is None
     try:
         adapter.switch({"provider": "cursor", "access_token": "x"})

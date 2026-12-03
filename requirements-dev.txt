@@ -2,3 +2,4 @@
 
 # Test tooling (not needed to run AI Switch).
 pytest>=8.0
+cryptography>=43

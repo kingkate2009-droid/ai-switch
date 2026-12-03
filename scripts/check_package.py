@@ -16,6 +16,40 @@ from urllib.request import ProxyHandler, build_opener
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def stop_server(process):
+    """Stop the one-file bootloader AND its server before removing isolated HOME."""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        # PATH is intentionally empty in the child. Use the trusted system tool
+        # explicitly: terminating only the bootloader leaves its child holding
+        # server.log and SQLite handles on Windows.
+        taskkill = Path(os.environ["SystemRoot"]) / "System32" / "taskkill.exe"
+        subprocess.run([str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=30)
+    else:
+        process.terminate()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def remove_server_log(path):
+    """Wait for Windows child-process handles to close before temp cleanup."""
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Packaged server still holds its log after shutdown")
+            time.sleep(0.1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -52,7 +86,8 @@ def main():
                 assert response.status == 200, (path, response.status)
                 return response.read()
 
-        with (home / "server.log").open("w+") as log:
+        log_path = home / "server.log"
+        with log_path.open("w+") as log:
             process = subprocess.Popen([str(binary)], cwd=home, env=env,
                                        stdout=log, stderr=subprocess.STDOUT)
             try:
@@ -95,13 +130,8 @@ def main():
                 print(log.read(), file=sys.stderr)
                 raise
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=10)
+                stop_server(process)
+        remove_server_log(log_path)
 
 
 if __name__ == "__main__":
