@@ -272,8 +272,12 @@ def test_site_script_waits_for_dynamic_checkin_controls_before_clicking():
     '<button disabled><svg aria-hidden="true"></svg>今日已签到</button>',
     '<button disabled><svg aria-hidden="true"></svg><span>今日已簽到</span></button>',
     '<button disabled><svg aria-hidden="true"></svg>Already checked in today</button>',
+    '<p>今日已领取</p>',
+    '<button disabled><svg aria-hidden="true"></svg><span>今日已领取</span></button>',
+    '<p>今天已经领取</p>',
+    '<p>今日已領取</p>',
 ])
-def test_site_script_marks_already_checked_in_before_clicking_visible_button(status_html):
+def test_site_script_marks_already_checked_in_or_claimed_before_clicking_visible_button(status_html):
     sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
     from pathlib import Path
     script = Path(__file__).resolve().parents[1] / 'browser-extension' / 'site.js'
@@ -294,6 +298,51 @@ def test_site_script_marks_already_checked_in_before_clicking_visible_button(sta
         page.wait_for_function("window.__reports.some(x=>x.result?.status==='done' && x.result?.code==='verified_today')", timeout=10000)
         assert page.evaluate('window.__clicks') == 0
         browser.close()
+
+
+@pytest.mark.parametrize('status_html', [
+    '<p>今日领取</p>',
+    '<p>今日签到</p>',
+    '<p>今日未领取</p>',
+    '<p>已领取</p>',
+    '<p>昨日已领取</p>',
+    '<p hidden>今日已领取</p>',
+    '<div style="display:none"><span>今日已领取</span></div>',
+])
+def test_site_script_claim_text_requires_visible_today_completion(status_html):
+    sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
+    from pathlib import Path
+    script = Path(__file__).resolve().parents[1] / 'browser-extension' / 'site.js'
+    with sync_playwright() as p:
+        browser = _chrome(p)
+        try:
+            page = browser.new_page()
+            page.route('**/*', lambda route: route.abort())
+            page.set_content('<html><body><button id="daily">每日签到</button><p id="result"></p>'
+                             + status_html + '</body></html>')
+            page.evaluate('''() => {
+              window.__reports=[]; window.__clicks=0;
+              document.querySelector('#daily').onclick=()=>{
+                window.__clicks++;
+                document.querySelector('#daily').disabled=true;
+                document.querySelector('#result').textContent='今日已领取';
+              };
+              window.chrome={runtime:{
+                onMessage:{addListener(fn){window.__listener=fn;}},
+                sendMessage(message){
+                  window.__reports.push(message);
+                  if(message.type==='AI_SWITCH_CLICKED') return Promise.resolve({ok:true});
+                }
+              }};
+            }''')
+            page.add_script_tag(path=str(script))
+            page.evaluate("window.__listener({type:'AI_SWITCH_CHECKIN',id:'claim-after-click'})")
+            page.wait_for_function("window.__reports.some(x=>x.result?.status==='success' && x.result?.code==='verified_today')", timeout=12000)
+            assert page.evaluate('window.__clicks') == 1
+            assert page.evaluate("window.__reports.some(x=>x.result?.status==='done')") is False
+            assert page.evaluate("window.__reports.find(x=>x.result?.status==='success').result.clicked") is True
+        finally:
+            browser.close()
 
 
 @pytest.mark.parametrize(('first_action', 'needs_retry'), [('确认', True), ('重新检测', False)])
@@ -646,7 +695,7 @@ def test_checkin_console_queues_for_existing_chrome_extension(site, monkeypatch,
                 assert pending['status'] == 'needs_permission'
                 claimed = page.request.post(origin + '/api/checkin/browser/extension/next',
                                             data={'origins': [pattern]}).json()['task']
-                assert claimed == {'id': job['id'], 'vendor_id': vendor['id'], 'key_id': '', 'url': site,
+                assert claimed == {'id': job['id'], 'vendor_id': vendor['id'], 'key_id': '', 'account_id': '', 'url': site,
                                    'origin': pattern, 'script': ''}
                 assert page.request.post(origin + '/api/checkin/browser/extension/next',
                                          data={'origins': [pattern]}).json()['task'] is None
@@ -671,7 +720,11 @@ def test_checkin_console_queues_for_existing_chrome_extension(site, monkeypatch,
                 expect(row.locator('button[onclick^="doVendorKeyCheckin("]')).to_have_count(0)
                 expect(row.locator('button[onclick^="startBrowserCheckin("]')).to_have_count(0)
                 expect(row.locator('button[onclick^="startVendorKeyBrowserCheckin("]')).to_have_count(0)
-                expect(row.locator('[data-checkin-key]')).to_contain_text(page.evaluate("_('checkin.statusDone')"))
+                # API keys are not login accounts or independent check-in rows.
+                expect(row.locator('[data-checkin-key]')).to_have_count(0)
+                # Browser verification has its own localized success label.
+                expect(row.locator('td').nth(2).locator('.badge-ok')).to_be_visible()
+                assert page.evaluate('(id) => vendorCheckedInToday(_checkinVendors.find(v => v.id === id), checkinToday())', vendor['id'])
                 expect(page.locator('#browserCheckinAllBtn')).to_be_enabled()
                 # The actual history dialog retains a Key failure even when
                 # the vendor/site confirms success on the same calendar day.

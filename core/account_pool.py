@@ -20,9 +20,11 @@ _REFRESH_INFLIGHT: dict[str, dict] = {}
 
 
 def _number(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -57,12 +59,15 @@ def _window_state(window: object, now: float) -> dict:
         return {"supported": False, "state": "unknown", "reason": "window_unsupported"}
     remaining = _number(window.get("remaining"))
     reset_at = _timestamp(window.get("resetAt") or window.get("reset_at"))
-    if remaining is None:
+    if reset_at is not None and not 0 < reset_at < 253402300800:  # Unix seconds before year 10000
+        reset_at = None
+    if reset_at is not None and reset_at <= now:
+        # The snapshot describes the previous window, not the new balance.
+        return {"supported": True, "state": "unknown", "reason": "window_elapsed", "reset_at": reset_at}
+    if remaining is None or remaining > 100:
         return {"supported": True, "state": "unknown", "reason": "remaining_unknown", "reset_at": reset_at}
     if remaining > 0:
         return {"supported": True, "state": "available", "remaining": remaining, "reset_at": reset_at}
-    if reset_at is not None and reset_at <= now:
-        return {"supported": True, "state": "available", "remaining": 0.0, "reset_at": reset_at}
     return {"supported": True, "state": "exhausted", "remaining": 0.0, "reset_at": reset_at}
 
 
@@ -75,66 +80,45 @@ def account_eligibility(account: dict, *, now: Optional[float] = None) -> dict:
     available.
     """
     now = time.time() if now is None else now
+    quota = account.get("quota") if isinstance(account.get("quota"), dict) else {}
+    quota_status = str(quota.get("status") or "unknown").strip().lower()
+    if quota_status not in ("supported", "unsupported", "error"):
+        quota_status = "unknown"
+    # A failed or unknown snapshot may still contain a previous probe's windows.
+    raw = quota.get("windows") if quota_status == "supported" else None
+    windows = {name: _window_state(raw.get(name) if isinstance(raw, dict) else None, now)
+               for name in ("fiveHour", "sevenDay")}
+    diagnostics = {
+        "windows": windows,
+        "quota_status": quota_status,
+        "quota_error": _diagnostic_text(quota.get("lastError") or account.get("last_error")),
+        "reset_at": None,
+        "recovery_at": None,
+    }
     status = str(account.get("status") or "active").lower()
     if status not in ("active", "ready", ""):
-        return {
-            "eligible": False,
-            "reason": "account_" + status,
-            "windows": {},
-            "reset_at": None,
-            "recovery_at": None,
-            "quota_status": "unknown",
-            "quota_error": _diagnostic_text(account.get("last_error")),
-        }
+        return {**diagnostics, "eligible": False, "reason": "account_" + status}
 
     expires_at = _timestamp(account.get("expires_at"))
     has_refresh = bool(str(account.get("refresh_token") or "").strip())
     if expires_at is not None and expires_at <= now and not has_refresh:
-        return {
-            "eligible": False,
-            "reason": "access_token_expired",
-            "windows": {},
-            "reset_at": None,
-            "recovery_at": None,
-            "quota_status": "unknown",
-            "quota_error": _diagnostic_text(account.get("last_error")),
-        }
+        return {**diagnostics, "eligible": False, "reason": "access_token_expired"}
 
-    quota = account.get("quota") if isinstance(account.get("quota"), dict) else {}
-    quota_status = str(quota.get("status") or "unknown").strip().lower()
-    quota_error = _diagnostic_text(quota.get("lastError") or account.get("last_error"))
-    # An error/unsupported snapshot may retain windows from a previous
-    # successful probe. Those values are stale evidence and must not block an
-    # account after the current probe stopped being authoritative.
-    if quota_status in ("error", "unsupported"):
-        windows_raw = {}
-        quota_reason = "quota_" + quota_status
-    else:
-        windows_raw = quota.get("windows") if isinstance(quota.get("windows"), dict) else {}
-        quota_reason = "available"
-    windows = {name: _window_state(windows_raw.get(name), now) for name in ("fiveHour", "sevenDay")}
     exhausted = [name for name, state in windows.items() if state["state"] == "exhausted"]
     if exhausted:
         resets = [windows[name].get("reset_at") for name in exhausted]
-        recovery_at = min(resets) if resets and all(reset is not None for reset in resets) else None
+        recovery_at = max(resets) if all(reset is not None for reset in resets) else None
         return {
+            **diagnostics,
             "eligible": False,
             "reason": "quota_exhausted",
-            "windows": windows,
             "reset_at": recovery_at,
             "recovery_at": recovery_at,
-            "quota_status": quota_status,
-            "quota_error": quota_error,
         }
-    return {
-        "eligible": True,
-        "reason": quota_reason,
-        "windows": windows,
-        "reset_at": None,
-        "recovery_at": None,
-        "quota_status": quota_status,
-        "quota_error": quota_error,
-    }
+    reason = "quota_" + quota_status if quota_status in ("error", "unsupported") else "quota_unknown"
+    if any(window["state"] == "available" for window in windows.values()):
+        reason = "available"
+    return {**diagnostics, "eligible": True, "reason": reason}
 
 
 def rank_accounts(accounts: list, *, provider: str = "", now: Optional[float] = None) -> list:
@@ -155,6 +139,7 @@ def rank_accounts(accounts: list, *, provider: str = "", now: Optional[float] = 
         if wanted and _norm_provider(account.get("provider")) != wanted:
             continue
         eligibility = account_eligibility(account, now=now)
+        quota = account.get('quota') if isinstance(account.get('quota'), dict) else {}
         known_remaining = [
             state["remaining"] for state in eligibility["windows"].values()
             if state.get("state") == "available" and state.get("remaining") is not None
@@ -169,9 +154,9 @@ def rank_accounts(accounts: list, *, provider: str = "", now: Optional[float] = 
             "plan_type": str(account.get("plan_type") or ""),
             "status": str(account.get("status") or "active"),
             "eligibility": eligibility,
-            "quota_status": str((account.get("quota") or {}).get("status") or "unknown"),
-            "last_sync_at": (account.get("quota") or {}).get("lastSyncAt"),
-            "quota_source": str((account.get("quota") or {}).get("source") or ""),
+            "quota_status": eligibility["quota_status"],
+            "last_sync_at": quota.get("lastSyncAt"),
+            "quota_source": str(quota.get("source") or ""),
             "quota_error": eligibility.get("quota_error") or "",
             "refresh_error": _diagnostic_text(account.get("last_error")),
             "next_reset_at": recovery_at,
@@ -179,8 +164,8 @@ def rank_accounts(accounts: list, *, provider: str = "", now: Optional[float] = 
         })
     rows.sort(key=lambda row: (
         not row["eligibility"]["eligible"],
-        row["score"] < 0,
-        -row["score"],
+        row["eligibility"]["eligible"] and row["score"] < 0,
+        -row["score"] if row["eligibility"]["eligible"] else 0,
         row["next_reset_at"] is None,
         row["next_reset_at"] if row["next_reset_at"] is not None else float("inf"),
         row["id"],
@@ -194,13 +179,19 @@ def pool_snapshot(accounts: Optional[list] = None, *, provider: str = "") -> dic
     if accounts is None:
         from core.accounts import list_accounts
         accounts = list_accounts()
-    rows = rank_accounts(accounts, provider=provider)
+    now = time.time()
+    rows = rank_accounts(accounts, provider=provider, now=now)
+    # Re-evaluate at the first changing window, even when a later window
+    # will continue to block the account. No provider refresh is required.
+    next_reset = min((w['reset_at'] for row in rows for w in row['eligibility']['windows'].values()
+                      if w['state'] != 'unknown' and w.get('reset_at') is not None), default=None)
     reasons = {}
     for row in rows:
         reason = row["eligibility"].get("reason") or "unknown"
         reasons[reason] = reasons.get(reason, 0) + 1
     return {
         "provider": provider or "",
+        "recheck_after_ms": math.ceil((next_reset - now) * 1000) if next_reset is not None else None,
         "accounts": rows,
         "eligible": sum(1 for row in rows if row["eligibility"]["eligible"]),
         "blocked": sum(1 for row in rows if not row["eligibility"]["eligible"]),

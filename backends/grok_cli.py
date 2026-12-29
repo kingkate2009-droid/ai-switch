@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer
 import os
 import shutil
 import subprocess
@@ -98,7 +99,7 @@ class GrokCliAdapter(BackendAdapter):
             if k in seen or v is None:
                 continue
             lines.append(f'{k}="{v}"')
-        with open(self._env_path, "w") as f:
+        with atomic_writer(self._env_path) as f:
             f.write("\n".join(lines).rstrip() + "\n")
 
     def _resolve_key_env(self, vendor: dict) -> tuple[str, str]:

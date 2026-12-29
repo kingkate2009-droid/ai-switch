@@ -92,13 +92,16 @@ def test_headers_update_and_clear():
 
 def test_opencode_config_includes_headers():
     """The generated OpenCode provider must carry options.headers."""
+    from unittest.mock import patch
     client = _client()
     v = _create_vendor(client)
-    resp = client.post("/api/vendors/%s/keys" % v["id"], json={
-        "name": "k1",
-        "api_key": "sk-test-headers",
-        "skip_health_check": True,
-    })
+    with patch('app.reconcile_all_async') as enqueue:
+        resp = client.post("/api/vendors/%s/keys" % v["id"], json={
+            "name": "k1",
+            "api_key": "sk-test-headers",
+            "skip_health_check": True,
+        })
+        enqueue.assert_called_once_with()
     assert resp.status_code == 201, resp.status_code
     kid = resp.get_json()["key"]["id"]
 

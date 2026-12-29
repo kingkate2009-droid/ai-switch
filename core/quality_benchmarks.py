@@ -90,7 +90,24 @@ CASES += (
 )
 
 
-def select_cases(profile="quick"):
+def center_cases():
+    from core.prompt_updates import graded
+    return {**{'qa-' + c['id']: c for c in CASES},
+            **{'community-' + c['id']: c for c in AUTO_CASES}, **{c['id']: c for c in graded()}}
+
+
+def select_cases(profile="standard", case_ids=None):
+    if profile == 'center':
+        if (not isinstance(case_ids, (list, tuple)) or not 1 <= len(case_ids) <= 128
+                or not all(isinstance(x, str) and len(x) <= 100 for x in case_ids)
+                or len(set(case_ids)) != len(case_ids)):
+            raise ValueError('Select distinct scored questions from Prompt Center')
+        bank = center_cases()
+        if any(ident not in bank for ident in case_ids):
+            raise ValueError('Unknown or expired question; reload Prompt Center')
+        return [dict(bank[ident], id=ident) for ident in sorted(case_ids)]
+    if case_ids is not None:
+        raise ValueError('case_ids require the center profile')
     if profile == "community":
         return list(AUTO_CASES)
     if profile not in ("quick", "standard"):
@@ -104,9 +121,9 @@ def select_cases(profile="quick"):
     return [by_category[category][index] for index in range(2) for category in CATEGORIES]
 
 
-def suite_id(profile, repeats):
+def suite_id(profile, repeats, *, cases=None):
     payload = {"version": BENCHMARK_VERSION, "profile": profile, "repeats": repeats,
-               "cases": select_cases(profile), "max_output_tokens": 1024}
+               "cases": select_cases(profile) if cases is None else cases, "max_output_tokens": 1024}
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
@@ -165,6 +182,8 @@ def grade(case, answer):
 
 def benchmark_catalog():
     return {"benchmark_version": BENCHMARK_VERSION, "categories": list(CATEGORIES),
+            "questions": [dict(id=ident, title=c['title'], category=c['category'], prompt=c['prompt'])
+                          for ident, c in center_cases().items()],
             "profiles": {name: {"cases": len(select_cases(name)), "max_output_tokens": 1024,
                                 "suite_ids": {str(n): suite_id(name, n) for n in (1, 2)}}
-                         for name in ("quick", "standard", "community")}, "repeats": [1, 2]}
+                         for name in ("standard", "community")}, "repeats": [1, 2]}

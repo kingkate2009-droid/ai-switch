@@ -97,6 +97,7 @@ For Cherry Studio/Cindy, choose **Import provider** in backend details instead o
 - Multiple vendors and keys, provider presets and custom endpoints, tags, search, batch import/undo and archive/restore.
 - Per-model Chat Completions, Responses, Anthropic Messages and Gemini endpoint evidence; explicit protocol settings constrain sync rather than silently converting it.
 - Scheduled health monitoring with per-key opt-out. A skipped probe is not proof of model capability.
+- [Scheduled image generation](docs/scheduled-tasks.md): named tasks, supplier/key/model selection, one-time/daily/interval schedules, server output directory picker and run history. Disabled by default; enabling or running requires cost confirmation.
 - Automatic model inventory refresh, or a manual per-key model list for APIs without a discovery endpoint. Failed discovery retains the previous inventory; a successful empty list clears it.
 - Per-key display aliases preserve upstream model IDs. Backend header templates can be imported into vendor headers with explicit overwrite behavior.
 - Sync previews, installed-tool checks and ownership-aware merging where supported. Adapter behavior varies: review the [backend matrix](docs/backends.md) before enabling writes.
@@ -212,11 +213,11 @@ These are earlier-version UI examples from an isolated demo with **fictional dat
 AI_SWITCH_HOST=0.0.0.0 python run.py
 # Inject a management token without placing it in a command-line argument:
 AI_SWITCH_ACCESS_TOKEN="$YOUR_MANAGEMENT_TOKEN" python run.py
-# Local inspection without starting the background scheduler:
-AI_SWITCH_NO_SCHEDULER=1 python run.py
+# Local inspection without health or image-task schedulers:
+AI_SWITCH_NO_SCHEDULER=1 AI_SWITCH_NO_TASK_SCHEDULER=1 python run.py
 ```
 
-The scheduler switch affects that process only; it does not change saved monitoring settings. An occupied configured port causes startup to fail rather than choosing a different port.
+The scheduler switches affect that process only; they do not change saved monitoring/task settings. Health and image-task schedulers are independently controlled. An occupied configured port causes startup to fail rather than choosing a different port.
 
 ## Documentation
 

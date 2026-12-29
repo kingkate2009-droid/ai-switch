@@ -15,6 +15,7 @@ function chatMonitorHeartbeat() {
 }
 function chatMode() { return $('chatMode').value; }
 function chatNeedsClip(mode) { return ['listen','watch','transcribe'].includes(mode); }
+function chatAudioMode(mode=chatMode()) { return ['speak', 'transcribe', 'listen'].includes(mode); }
 function chatModeUI() {
   const mode = chatMode(), media = mode === 'image' || mode === 'video';
   $('chatTemplateTools').hidden=!['text','multimodal'].includes(mode);
@@ -286,6 +287,10 @@ function chatFilterKeys() {
   $('chatKeyMatches').textContent = '';
 }
 var chatModelIndex = -1;
+function chatModelLabel(model) {
+  const label = model.name === model.id ? model.id : model.name + ' · ' + model.id;
+  return label + ((['image', 'video'].includes(chatMode()) || chatAudioMode()) && model.configured_only?.length ? ' · ' + chatText('configuredOnly') : '');
+}
 function chatOpenModels() {
   if ($('chatModelSearch').disabled) return;
   $('chatModelSearch').value = '';
@@ -323,7 +328,7 @@ function chatFilterModels() {
   $('chatModelSearch').removeAttribute('aria-activedescendant');
   matches.forEach((m, i) => {
     const option = document.createElement('button'); option.type = 'button'; option.setAttribute('role', 'option'); option.id = 'chat-model-option-' + i;
-    option.textContent = m.name === m.id ? m.id : m.name + ' · ' + m.id;
+    option.textContent = chatModelLabel(m);
     option.setAttribute('aria-selected', String($('chatModel').value === m.id));
     option.onmousedown = e => e.preventDefault();
     option.onclick = () => { if ($('chatModelSearch').disabled) return; $('chatModel').value = m.id; chatSelectModel(); };
@@ -353,7 +358,7 @@ function chatPopulate(filterChanged=false) {
 }
 function chatSelectKey(model, endpoint) {
   const select = $('chatModel'); select.replaceChildren();
-  (chatTarget()?.models || []).forEach(m => chatOption(select, m.id, m.name === m.id ? m.id : m.name + ' · ' + m.id));
+  (chatTarget()?.models || []).forEach(m => chatOption(select, m.id, chatModelLabel(m)));
   if (model && Array.from(select.options).some(o => o.value === model)) select.value = model;
   else if (model) { chatOption(select, model, model + ' · ' + chatText('unavailable')); select.value = model; }
   chatSelectModel(endpoint);
@@ -366,6 +371,8 @@ function chatSelectModel(endpoint) {
   chatSaveSelection(); chatControls();
   chatCloseModels();
   if (chatMode() === 'multimodal' && model) $('chatModeHint').textContent = chatText(model.vision_source === 'gateway' ? 'visionGateway' : model.vision_source === 'metadata' ? 'visionMetadata' : 'visionFamily');
+  if (['image', 'video'].includes(chatMode())) $('chatModeHint').textContent = chatText(chatMode() + 'Hint') + ' ' + chatText('mediaAvailability');
+  if (chatAudioMode()) $('chatModeHint').textContent = chatText(chatMode() + 'Hint') + ' ' + chatText('audioAvailability');
 }
 function chatSaveSelection() {
   if (chatSession()) chatSession().selection = {key: $('chatKey').value, model: $('chatModel').value, endpoint: $('chatEndpoint').value, filter:$('chatProtocolFilter').value};
@@ -394,7 +401,7 @@ async function loadChat() {
     if (version !== chatLoadVersion) return;
     if (res.error) throw new Error(res.error);
     chatTargets = res.targets || []; chatPopulate();
-    $('chatStatus').textContent = chatTargets.length ? '' : chatText('noModeTargets');
+    $('chatStatus').textContent = chatTargets.length ? '' : chatText(chatAudioMode() ? 'noAudioTargets' : ['image', 'video'].includes(chatMode()) ? 'noMediaTargets' : 'noModeTargets');
   } catch (e) { $('chatStatus').textContent = e.message; }
 }
 function chatRender() {
@@ -527,6 +534,8 @@ async function chatSend(event) {
   const session = chatSession();
   // Failed/aborted turns stay visible but are not sent as fabricated context.
   const mode = chatMode(), media = mode === 'image' || mode === 'video';
+  if (media && !confirm(chatText('mediaConfirm'))) return;
+  if (chatAudioMode(mode) && !confirm(chatText('audioConfirm'))) return;
   const av = chatNeedsClip(mode) || mode === 'speak', draft = chatAttachments, draftText = input.value;
   if (chatNeedsClip(mode) && draft.length !== 1) return;
   const history = media || av ? [] : session.messages.filter(m => !m.error && !m.tools?.length && m.content && (!m.mode || m.mode === mode)).map(m => ({role: m.role, content: m.content, ...(m.files ? {files: m.files} : {}), ...(mode === 'multimodal' && m.images ? {images: m.images} : {})}));

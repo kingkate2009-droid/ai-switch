@@ -402,6 +402,8 @@ class CodexCliAdapter(BackendAdapter):
         if not _vendor_is_codex_switchable(vendor):
             return
 
+        if not vendor.get("id"):
+            return
         provider_id = _provider_id(vendor["id"])
         base_url = _base_url(vendor)
         if not base_url:
@@ -413,13 +415,12 @@ class CodexCliAdapter(BackendAdapter):
         self._save_config(cfg)
 
     def _set_active_auth(self, api_key: str) -> None:
-        """Write auth.json + process env for the active API key."""
+        """Write active auth only to the selected Codex home."""
         if not api_key:
             return
         auth = self._load_auth()
         auth["OPENAI_API_KEY"] = api_key
         self._save_auth(auth)
-        os.environ["OPENAI_API_KEY"] = api_key
 
     def _remove_vendor_from_config(self, vendor_id: str) -> None:
         """Remove a vendor entry from config.toml model_providers."""
@@ -436,6 +437,8 @@ class CodexCliAdapter(BackendAdapter):
             self._save_config(cfg)
 
     def on_key_added(self, vendor: dict, key: dict) -> None:
+        if not vendor.get("id"):
+            return
         if not key.get("api_key") or not key.get("enabled", True) or not _vendor_is_codex_switchable(vendor):
             return
         # Only write provider catalog entry. Do NOT hijack active auth/provider
@@ -464,7 +467,8 @@ class CodexCliAdapter(BackendAdapter):
 
     def on_key_removed(self, vendor: dict, key: dict) -> None:
         # Remove from config.toml
-        self._remove_vendor_from_config(vendor["id"])
+        if vendor.get("id"):
+            self._remove_vendor_from_config(vendor["id"])
 
         # If this was the active key in auth.json, clear it
         auth = self._load_auth()
@@ -473,7 +477,8 @@ class CodexCliAdapter(BackendAdapter):
             self._save_auth(auth)
 
     def on_vendor_removed(self, vendor: dict) -> None:
-        self._remove_vendor_from_config(vendor["id"])
+        if vendor.get("id"):
+            self._remove_vendor_from_config(vendor["id"])
 
     def reconcile(self) -> None:
         from core.gateway_sync import reconcile as reconcile_gateway
@@ -484,7 +489,7 @@ class CodexCliAdapter(BackendAdapter):
         if get_backend_config(self.name).get("disabled"):
             return
 
-        vendors = get_vendors()
+        vendors = [v for v in get_vendors() if v.get("id")]
         cfg = self._load_config()
         providers = cfg.get("model_providers") or {}
 
@@ -703,7 +708,7 @@ class CodexCliAdapter(BackendAdapter):
         cfg = self._load_config()
         providers = cfg.get("model_providers") or {}
         active_id = cfg.get("model_provider") or ""
-        vendors = get_vendors()
+        vendors = [v for v in get_vendors() if v.get("id")]
         vendors_by_id = {str(v["id"]): v for v in vendors}
 
         result = []

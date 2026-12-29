@@ -290,6 +290,8 @@ def _upstream_candidates() -> list[dict]:
     from core.data import get_settings
     monitoring = get_settings().get("health_check_enabled", True)
     # (vendor,key,endpoint_type) → candidate
+    from core import model_guard
+    blocked = model_guard.blocked_scopes()
     grouped: dict[tuple, dict] = {}
     for v in get_vendors():
         if v.get("enabled") is False or v.get("archived"):
@@ -315,6 +317,8 @@ def _upstream_candidates() -> list[dict]:
             if not models:
                 continue
             for mid in models:
+                if model_guard.scope(vid, mid) in blocked:
+                    continue
                 buckets = _coarse_endpoint_types_for_model(v, k, mid)
                 for ep in buckets:
                     gkey = (vid, kid, ep)
@@ -494,6 +498,8 @@ def rebuild_all_downstream_routes() -> dict:
 
 def resolve_route(downstream: dict, model: str, *, endpoint_type: str = "openai") -> Optional[dict]:
     """Pick an upstream route for model + endpoint type. Returns live secret included."""
+    from core import model_guard
+    blocked = model_guard.blocked_scopes()
     model = (model or "").strip()
     if not model:
         return None
@@ -534,6 +540,9 @@ def resolve_route(downstream: dict, model: str, *, endpoint_type: str = "openai"
             # allow suffix match: provider/model vs model
             if not any(str(m) == model or str(m).endswith("/" + model) or model.endswith("/" + str(m)) for m in models):
                 continue
+        if any(model_guard.scope(r.get('vendor_id'), mid) in blocked for mid in [model, *models]
+               if mid == model or str(mid).endswith('/' + model) or model.endswith('/' + str(mid))):
+            continue
         # load live secret
         v = get_vendor(str(r.get("vendor_id")))
         k = get_key(str(r.get("vendor_id")), str(r.get("key_id"))) if v else None
@@ -559,12 +568,14 @@ def list_models_for_downstream(downstream: dict) -> list[dict]:
     the model's highest rate (default = max).
     """
     from core.pricing import get_model_price
+    from core import model_guard
+    blocked = model_guard.blocked_scopes()
     overrides = downstream.get("model_prices") or {}
     seen = set()
     out = []
     for r in downstream.get("routes") or []:
         for m in r.get("models") or []:
-            if m in seen:
+            if m in seen or model_guard.scope(r.get('vendor_id'), m) in blocked:
                 continue
             seen.add(m)
             price = get_model_price(m)

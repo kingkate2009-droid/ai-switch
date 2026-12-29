@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer
 import json
 import os
 import subprocess
@@ -41,7 +42,7 @@ class GooseAdapter(BackendAdapter):
 
     def _save_config(self, data: dict) -> None:
         self._config_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._config_path, "w") as f:
+        with atomic_writer(self._config_path) as f:
             yaml.dump(data, f, default_flow_style=False)
 
     def _load_secrets(self) -> dict:
@@ -52,7 +53,7 @@ class GooseAdapter(BackendAdapter):
 
     def _save_secrets(self, data: dict) -> None:
         self._config_dir.mkdir(parents=True, exist_ok=True)
-        with open(self._secrets_path, "w") as f:
+        with atomic_writer(self._secrets_path) as f:
             yaml.dump(data, f, default_flow_style=False)
 
     @property

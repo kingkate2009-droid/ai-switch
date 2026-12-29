@@ -453,9 +453,10 @@ def enriched_env() -> dict:
         if p.is_dir():
             extras.append(str(p))
     if is_windows():
+        local_appdata = env_path("LOCALAPPDATA")
         for p in (
             home / "AppData" / "Local" / "Programs",
-            env_path("LOCALAPPDATA") / "Programs" if env_path("LOCALAPPDATA") else None,
+            local_appdata / "Programs" if local_appdata else None,
             Path(r"C:\Program Files\nodejs"),
             Path(r"C:\Program Files\Git\cmd"),
         ):
@@ -794,9 +795,10 @@ class BackendAdapter:
         user asked to push what was scanned, not what passed a probe.
         """
         from core.data import get_enabled_models, list_model_ids
-        if is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or "")):
-            return self.filter_model_ids(vendor, key, list_model_ids(key))
-        return self.filter_model_ids(vendor, key, get_enabled_models(key))
+        from core.model_guard import allowed_models
+        forced = is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or ""))
+        models = list_model_ids(key) if forced else get_enabled_models(key)
+        return self.filter_model_ids(vendor, key, allowed_models(vendor.get('id'), models))
 
     @staticmethod
     def iter_syncable_keys():

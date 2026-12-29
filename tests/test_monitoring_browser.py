@@ -15,6 +15,17 @@ def test_monitoring_center_renders_api_agent_and_cooperative_end(monkeypatch):
     monitoring.upsert_agent('browser-agent', {
         'name':'Browser fixture', 'backend':'fixture', 'task':'UI lifecycle test', 'status':'running'
     })
+    from core import native_monitoring
+    inventory = native_monitoring.engine_inventory
+    release = threading.Event()
+    scans = []
+
+    def slow_inventory(*args):
+        scans.append(True)
+        assert release.wait(30)
+        return inventory(*args)
+
+    monkeypatch.setattr(native_monitoring, 'engine_inventory', slow_inventory)
     server=make_server('127.0.0.1', 0, app, threaded=True)
     thread=threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -33,12 +44,20 @@ def test_monitoring_center_renders_api_agent_and_cooperative_end(monkeypatch):
             page.goto(f'http://127.0.0.1:{server.server_port}/', wait_until='domcontentloaded')
             page.locator('.nav-item[data-view="monitoring"]').click()
             page.locator('.monitor-map-root').get_by_text('AI-SWITCH').wait_for(timeout=5000)
-            page.locator('#monitorEngines .monitor-engine-card').first.wait_for(timeout=5000)
-            assert page.locator('#monitorEngines .monitor-engine-card').count() == len(__import__('backends').get_all())
-            page.wait_for_timeout(5200)
-            assert len(monitor_polls) >= 2  # Initial fetch plus 5-second auto-refresh.
+            # Check a real refresh while the first scan is still blocked.
+            with page.expect_response('**/api/monitoring/sessions', timeout=8000):
+                page.get_by_text('Browser fixture').wait_for(timeout=5000)
+            assert len(monitor_polls) >= 2 and len(scans) == 1
             page.evaluate('clearInterval(_monitorRefreshTimer)')
-            page.get_by_text('Browser fixture').wait_for(timeout=10000)
+            release.set()
+            page.locator('#monitorEngines .monitor-engine-card').first.wait_for(timeout=15000)
+            assert page.locator('#monitorEngines .monitor-engine-card').count() == len(__import__('backends').get_all())
+            page.route('**/api/monitoring/engines', lambda route: route.fulfill(
+                status=404, content_type='application/json', body='{"error":"not found"}'))
+            page.evaluate('loadMonitoringCenter()')
+            page.locator('#monitorEngines').get_by_text('当前服务进程中不可用', exact=False).wait_for(timeout=5000)
+            assert page.locator('.monitor-map-root').is_visible()
+            assert not page.locator('#monitorEngineCount').inner_text()
             page.get_by_role('button', name='请求结束').click()
             page.get_by_text('指令已发送，等待 Agent 确认').wait_for(timeout=5000)
             page.evaluate("""async () => {
@@ -117,8 +136,10 @@ def test_monitoring_center_renders_api_agent_and_cooperative_end(monkeypatch):
         assert detail['commands'][-1]['command']=='end'
         assert detail['commands'][-1]['state']=='pending'
     finally:
+        release.set()
         server.shutdown()
         thread.join(timeout=2)
+        server.server_close()
 
 
 def test_monitoring_center_explains_unloaded_api_404():

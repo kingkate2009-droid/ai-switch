@@ -6,7 +6,7 @@ import re
 
 import requests
 from core.chat_events import decode_frame
-from core import chat_av
+from core import chat_av, model_guard
 
 from core.data import get_vendors, get_vendor, list_model_ids, vendor_headers
 from core.endpoints import (
@@ -32,6 +32,10 @@ def vision_source(key, model):
 
 
 def chat_endpoints(key, model, mode='text', vendor=None):
+    if mode in ('image', 'video'):
+        return media_endpoints(key, model, mode, vendor)
+    if mode in ('speak', 'transcribe', 'listen'):
+        return audio_endpoints(key, model, mode, vendor)
     # Use latest successful evidence, including opted-out keys. Never invent a
     # successful test from the global monitoring switch or another key's result.
     if (vendor or {}).get('archived') or key.get('archived') or not key.get('api_key') or not model_is_verified_usable(key, model, max_age_seconds=None):
@@ -57,19 +61,76 @@ def chat_endpoints(key, model, mode='text', vendor=None):
     return [ep for ep in protocols if ep in selected and (state.get('checks', {}).get(ep) or {}).get('healthy') is True]
 
 
+def audio_endpoints(key, model, mode, vendor=None):
+    """Speech inventory can be tried explicitly without a paid health probe."""
+    if ((vendor or {}).get('archived') or key.get('archived')
+            or key.get('enabled') is False or not key.get('api_key')
+            or model in set(key.get('disabled_models') or [])
+            or ((key.get('model_health') or {}).get(model) or {}).get('healthy') is False):
+        return []
+    capability = model_capability_record(vendor, key, model)
+    protocols = chat_av.protocols(capability, mode)
+    state = model_state(key, model)
+    checks = state.get('checks') or {}
+    # The task/direction above decides the operation. A generic audio endpoint
+    # probe or manual selection alone cannot convert ASR into TTS or vice versa.
+    selected = expand_endpoint_values(state.get('selected') if state.get('mode') == 'manual'
+                                      else state.get('detected'))
+    candidates = selected if state.get('mode') == 'manual' or any(ep in protocols for ep in selected) else endpoint_candidates(vendor or {}, '')
+    return [ep for ep in protocols if (checks.get(ep) or {}).get('healthy') is not False
+            and ep in candidates]
+
+
+def media_endpoints(key, model, mode, vendor=None):
+    """Explicit media sends need inventory, not a prior billable generation.
+
+    Availability is not proof of successful generation. Honour exclusions and
+    failed endpoint evidence, and leave text chat's verified-only gate intact.
+    """
+    if ((vendor or {}).get('archived') or key.get('archived')
+            or key.get('enabled') is False or not key.get('api_key')
+            or model in set(key.get('disabled_models') or [])
+            or ((key.get('model_health') or {}).get(model) or {}).get('healthy') is False):
+        return []
+    endpoint = 'openai_images' if mode == 'image' else 'openai_videos'
+    state = model_state(key, model)
+    capability = model_capability_record(vendor, key, model)
+    checks = state.get('checks') or {}
+    if (checks.get(endpoint) or {}).get('healthy') is False:
+        return []
+    if state.get('mode') == 'manual':
+        return [endpoint] if endpoint in expand_endpoint_values(state.get('selected')) else []
+    # Explicit output metadata takes precedence over a model-name heuristic.
+    output = capability['outputs'][mode]
+    if output['source'] == 'metadata' and output['supported'] is not True:
+        return []
+    if endpoint in expand_endpoint_values(state.get('detected')):
+        return [endpoint]
+    if output['supported'] is not True:
+        return []
+    candidates = endpoint_candidates(vendor or {}, model)
+    return [endpoint] if endpoint in candidates or (
+        output['source'] == 'metadata' and any(ep in PROTOCOLS for ep in candidates)
+    ) else []
+
+
 def targets(mode='text'):
     rows = []
+    blocked = model_guard.blocked_scopes()
     for vendor in get_vendors():
         if mode in chat_av.MODES and vendor.get('archived'):
             continue
         for key in vendor.get('keys') or []:
             models = []
             for mid in list_model_ids(key):
+                if model_guard.scope(vendor['id'], mid) in blocked:
+                    continue
                 endpoints = chat_endpoints(key, mid, mode, vendor)
                 if endpoints:
                     models.append({'id': mid, 'name': (key.get('model_aliases') or {}).get(mid) or mid,
                                    'endpoints': endpoints,
-                                   'configured_only': [ep for ep in endpoints if ep not in (model_state(key, mid).get('checks') or {})],
+                                   'configured_only': [ep for ep in endpoints if
+                                       (model_state(key, mid).get('checks', {}).get(ep) or {}).get('healthy') is not True],
                                    'vision_source': vision_source(key, mid) if mode == 'multimodal' else '',
                                    'capabilities': model_capability_record(vendor, key, mid)})
             if models:
@@ -112,10 +173,17 @@ def gateway_targets(mode='text'):
     return out
 
 
-def prepare(body):
+class _TextRequest(tuple):
+    """Local routing metadata stays outside the four wire fields and provider payload."""
+
+
+def prepare(body, *, unlimited_image_prompt=False, unlimited_scheduled_text=False):
     if not isinstance(body, dict):
         raise ValueError('Invalid chat request')
     mode = body.get('mode', 'text')
+    # Only trusted schedule callers opt out; never read either switch from JSON.
+    unlimited_image_prompt = ((unlimited_image_prompt and mode == 'image') or
+                              (unlimited_scheduled_text and mode == 'text'))
     if mode not in MODES:
         raise ValueError('Invalid mode')
     target_type = body.get('target_type', 'key')
@@ -141,11 +209,15 @@ def prepare(body):
         model = body.get('model')
         if not vendor or not key or not isinstance(model, str) or model not in list_model_ids(key):
             raise ValueError('Vendor, key or model not found')
+        if model_guard.blocked(vendor['id'], model):
+            raise ValueError('model_quarantined')
         endpoints = chat_endpoints(key, model, mode, vendor)
         if mode in chat_av.MODES and vendor.get('archived'):
             endpoints = []
         endpoint = body.get('endpoint') or next(iter(endpoints), None)
         if endpoint not in endpoints:
+            if mode in ('image', 'video', 'speak', 'transcribe', 'listen'):
+                raise ValueError('Media model is disabled, excluded, unsupported or has a failed endpoint check')
             raise ValueError('This key/model has no successful test for the selected endpoint; run a health check first')
     else:
         raise ValueError('Invalid chat target')
@@ -155,7 +227,7 @@ def prepare(body):
     for m in messages:
         if not isinstance(m, dict) or m.get('role') not in ('user', 'assistant') or not isinstance(m.get('content'), str) or not m['content'].strip():
             raise ValueError('Messages must contain a role and nonempty text')
-    if messages[-1]['role'] != 'user' or sum(len(m['content']) for m in messages) > 200000:
+    if messages[-1]['role'] != 'user' or (not unlimited_image_prompt and sum(len(m['content']) for m in messages) > 200000):
         raise ValueError('End with a user message; conversation limit is 200,000 characters')
     normalized = []
     total_images = 0
@@ -180,7 +252,7 @@ def prepare(body):
                 raise ValueError('Invalid text attachment (100,000 characters per file)')
             content += '\n\n--- Attachment: ' + file['name'].replace('\n', ' ').replace('\r', ' ') + ' ---\n' + file['text'] + '\n--- End attachment ---'
         total_text += len(content)
-        if total_text > 200000:
+        if not unlimited_image_prompt and total_text > 200000:
             raise ValueError('Conversation and attachments exceed 200,000 characters')
         images = m.get('images') or []
         if not isinstance(images, list) or len(images) > 4 or len(images) + len(files) > 8:
@@ -262,11 +334,45 @@ def prepare(body):
             payload['system'] = skill
         else:
             payload['systemInstruction'] = {'parts':[{'text':skill}]}
-    return url, dict(headers), payload, endpoint
+    prepared = _TextRequest((url, dict(headers), payload, endpoint))
+    prepared.target = (vendor['id'], key['id'], model, 'scheduled' if unlimited_scheduled_text else 'chat')
+    return prepared
 
 
 def sse(event, **data):
     return 'event: ' + event + '\ndata: ' + json.dumps(data, ensure_ascii=False) + '\n\n'
+
+
+def _scheduled_usage(endpoint, obj, previous=None):
+    """Normalize provider-reported token/cost fields without inventing usage."""
+    usage = {}
+    if endpoint == 'openai_chat':
+        usage = obj.get('usage') or {}
+    elif endpoint == 'openai_responses':
+        usage = (obj.get('response') or {}).get('usage') or obj.get('usage') or {}
+    elif endpoint == 'anthropic_messages':
+        usage = obj.get('usage') or {}
+    elif endpoint == 'gemini_generate':
+        usage = obj.get('usageMetadata') or {}
+    if not isinstance(usage, dict):
+        return previous or {}
+    merged = dict(previous or {})
+    for dest, keys in {
+        'prompt_tokens': ('prompt_tokens', 'input_tokens', 'promptTokenCount'),
+        'completion_tokens': ('completion_tokens', 'output_tokens', 'candidatesTokenCount'),
+        'total_tokens': ('total_tokens', 'totalTokenCount'),
+    }.items():
+        for key in keys:
+            value = usage.get(key)
+            if type(value) is int and value >= 0:
+                merged[dest] = value
+                break
+    raw_cost = usage.get('cost', obj.get('cost'))
+    if isinstance(raw_cost, dict):
+        raw_cost = raw_cost.get('total')
+    if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and raw_cost > 0:
+        merged['reported_cost_usd'] = float(raw_cost)
+    return merged
 
 
 def stream_gateway(prepared, send, usage_callback):
@@ -370,9 +476,12 @@ def stream_gateway(prepared, send, usage_callback):
 
 def stream_chat(prepared):
     url, headers, payload, endpoint = prepared
+    inspector = model_guard.Inspector(*prepared.target) if hasattr(prepared, 'target') else None
     # Own session: closing a chat must not close another worker's cached session.
     started = time.monotonic()
     try:
+        if inspector:
+            inspector.check()
         with requests.Session() as session:
             session.verify = False  # same transport policy as providers.py
             with session.post(url, headers=headers, json=payload, stream=True, timeout=(10, 60)) as response:
@@ -391,6 +500,8 @@ def stream_chat(prepared):
                 frame = []
                 size = 0
                 terminal = False
+                usage = {}
+                pending = []
                 for line in response.iter_lines(chunk_size=1, decode_unicode=True):
                     if time.monotonic() - started > 600:
                         raise TimeoutError()
@@ -406,24 +517,57 @@ def stream_chat(prepared):
                             terminal = True
                             break
                         data = json.loads(raw)
+                        if isinstance(data, dict):
+                            usage = _scheduled_usage(endpoint, data, usage)
                         if data.get('error') or data.get('type') in ('error', 'response.failed', 'response.incomplete'):
                             yield sse('error', message='Upstream could not complete the response')
                             return
+                        if inspector:
+                            inspector.inspect(data)
                         events, terminal, failed = decode_frame(endpoint, data)
                         if failed:
                             yield sse('error', message='Upstream could not complete the response')
                             return
                         for event, fields in events:
-                            yield sse(event, **fields)
+                            if inspector and (inspector.hold or event == 'tool' or pending):
+                                pending.append(sse(event, **fields))
+                            else:
+                                yield sse(event, **fields)
                         if terminal:
                             break
                 if not terminal:
                     yield sse('error', message='Stream ended before completion')
                     return
-                yield sse('done', duration_ms=int((time.monotonic() - started) * 1000))
+                if inspector:
+                    inspector.finish()
+                yield from pending
+                result = dict(duration_ms=int((time.monotonic() - started) * 1000))
+                if usage:
+                    result['usage'] = usage
+                    try:
+                        if usage.get('reported_cost_usd') is not None:
+                            result.update(cost_usd=round(usage['reported_cost_usd'], 8), cost_status='reported')
+                        elif usage.get('total_tokens') or usage.get('prompt_tokens') or usage.get('completion_tokens'):
+                            from core import pricing
+                            model = payload.get('model', '')
+                            table = pricing._rates_table()
+                            if pricing.matching_price_key(model, table):
+                                cost = pricing.estimate_cost(model, usage.get('prompt_tokens', 0),
+                                                             usage.get('completion_tokens', 0),
+                                                             usage.get('total_tokens', 0))
+                                result.update(cost_usd=cost, cost_status='estimated')
+                            else:
+                                result['cost_status'] = 'unknown'
+                    except Exception:
+                        result['cost_status'] = 'unknown'
+                yield sse('done', **result)
+    except model_guard.Blocked as exc:
+        yield sse('error', message='Model output blocked', code=exc.code)
     except (requests.Timeout, TimeoutError):
         yield sse('error', message='Upstream response timed out')
-    except requests.RequestException:
+    except requests.ConnectionError:
         yield sse('error', message='Upstream connection failed')
+    except requests.RequestException:
+        yield sse('error', message='Invalid or oversized upstream stream')
     except (ValueError, TypeError, AttributeError, KeyError):
         yield sse('error', message='Invalid or oversized upstream stream')

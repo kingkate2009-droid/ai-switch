@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer
 import os
 import subprocess
 from pathlib import Path
@@ -32,11 +33,11 @@ class AiderAdapter(BackendAdapter):
     def _save_config(self, data: dict) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
         if yaml:
-            with open(self._config_path, "w") as f:
+            with atomic_writer(self._config_path) as f:
                 yaml.dump(data, f, default_flow_style=False)
         else:
             # Write env vars format if yaml not available
-            with open(self._config_path, "w") as f:
+            with atomic_writer(self._config_path) as f:
                 for k, v in data.items():
                     if isinstance(v, str):
                         f.write(f"{k}: {v}\n")

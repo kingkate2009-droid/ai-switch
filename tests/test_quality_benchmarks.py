@@ -132,7 +132,7 @@ def test_statistics_are_null_safe_and_order_statistic_based():
 def fake_response_bodies(monkeypatch):
     # Protocol unit tests use already-decoded fake responses; real HTTP body
     # limits are exercised separately in test_quality_jobs.py.
-    monkeypatch.setattr(quality, '_read_quality_response', lambda response, deadline: response)
+    monkeypatch.setattr(quality, '_read_quality_response', lambda response, deadline, **kw: response)
 
 
 def test_chat_request_uses_wire_path_and_reports_truncation(monkeypatch):
@@ -164,7 +164,7 @@ def test_chat_request_uses_wire_path_and_reports_truncation(monkeypatch):
     assert result["input_tokens"] == 8
     assert result["fingerprint"] == {"system_fingerprint": "fp-test", "response_id": "chatcmpl-test",
                                      "service_tier": "standard",
-                                     "headers": {"server": "gateway-test", "x-request-id": "req-123"}}
+                                     "headers": {"server": "gateway-test", "x-request-id": "sha256:4e4af1e8fe818e12"}}
 
 
 def test_http_failure_is_classified_without_saving_upstream_body(monkeypatch):
@@ -227,7 +227,30 @@ def test_retry_timeout_counts_both_requests(monkeypatch):
         quality._request_text("openai_responses", "https://example.test", "key", "m", "p")
     assert error.value.attempts == 2
     assert error.value.kind == "timeout"
+    first, second = error.value.request_trace
+    assert first['http_status'] == 403
+    assert second['phase'] == 'waiting_headers' and 'http_status' not in second
     assert calls[-1]["json"]["tools"][0]["type"] == "function"
+
+
+def test_expired_agentic_retry_budget_does_not_invent_second_attempt(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 100
+    calls = []
+
+    def post(*args, **kwargs):
+        nonlocal now
+        calls.append(1)
+        now += quality.QUALITY_REQUEST_TIMEOUT_SECONDS
+        return SimpleNamespace(status_code=403, text='non_agentic_blocked')
+
+    monkeypatch.setattr(quality, 'time', SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(quality, '_new_session', lambda: SimpleNamespace(post=post))
+    with pytest.raises(quality.QualityRequestError, match='timeout') as error:
+        quality._request_text('openai_chat', 'https://example.test', 'key', 'm', 'p')
+    assert len(calls) == error.value.attempts == len(error.value.request_trace) == 1
+    assert error.value.request_trace[0]['http_status'] == 403
 
 
 def _mock_evaluation(monkeypatch, request):
@@ -236,14 +259,22 @@ def _mock_evaluation(monkeypatch, request):
     vendor = {"id": "vendor", "api_url": "https://example.test/v1", "keys": [key]}
     monkeypatch.setattr(quality, "get_vendor", lambda _: vendor)
     monkeypatch.setattr(quality, "model_is_verified_usable", lambda *_: True)
-    monkeypatch.setattr(quality, "effective_model_endpoints", lambda *_: ["openai_chat"])
+    monkeypatch.setattr(quality, "effective_model_endpoints", lambda *_, **_options: ["openai_chat"])
     monkeypatch.setattr(quality, "vendor_headers", lambda _: {})
     monkeypatch.setattr(quality, "get_extra_headers", lambda: {})
     monkeypatch.setattr(quality, "set_extra_headers", lambda _: None)
     monkeypatch.setattr(quality, "get_probe_timeout", lambda: 9)
     monkeypatch.setattr(quality, "get_model_price", lambda _: {"input": 1, "output": 3, "known": True})
     saved = {}
-    monkeypatch.setattr(quality, "update_model_quality_score", lambda v, k, m, record: saved.update(record=record))
+    def save(_vendor_id, _key_id, _model_id, record, _snapshot):
+        # Keep the small persistence contract used by production: return the
+        # merged report, including the previous report's history entry.
+        previous = key["quality_scores"]["model-x"]
+        history = {"score": previous.get("score"), "job_id": previous.get("job_id")}
+        merged = dict(record, history=[history])
+        saved["record"] = merged
+        return merged
+    monkeypatch.setattr(quality, "update_model_quality_score", save)
     monkeypatch.setattr(quality, "_request_text", request)
     return key, saved
 
@@ -294,7 +325,7 @@ def test_nov12_partial_report_timeouts_and_job_correlation(monkeypatch):
 
     key, saved = _mock_evaluation(monkeypatch,response)
     key['quality_scores']['model-x']['job_id'] = 'previous'
-    quality.evaluate_model_quality('vendor','key','model-x', job_id='current')
+    quality.evaluate_model_quality('vendor','key','model-x', job_id='current', profile='quick')
     report = saved['record']
     assert report['job_id']=='current' and report['history'][-1]['job_id']=='previous'
     assert report['status']=='partial' and report['request_count']==11 and report['completed']==5
@@ -349,7 +380,7 @@ def test_successful_retries_leave_cost_unknown_and_redact_metadata(monkeypatch):
 
     _mock_evaluation(monkeypatch, response)
     result = quality.evaluate_model_quality("vendor", "key", "model-x")
-    assert result["request_count"] == 24
+    assert result["request_count"] == 2 * len(CASES)
     assert result["estimated_cost_usd"] is None
     assert not result["usage"]["complete"]
     assert "local-test-key" not in json.dumps(result)
@@ -382,4 +413,5 @@ def test_quality_api_validates_options_and_report_route_isolated():
     response = client.get("/api/vendors/no/keys/no/models/no/quality")
     assert response.status_code == 404
     catalog = client.get("/api/models/quality-catalog").get_json()
-    assert catalog["benchmark"]["profiles"]["quick"]["cases"] == 12
+    assert "quick" not in catalog["benchmark"]["profiles"]
+    assert catalog["benchmark"]["profiles"]["standard"]["cases"] == len(CASES)

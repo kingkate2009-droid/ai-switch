@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 import uuid
 from typing import Optional
@@ -68,14 +69,19 @@ def _parse_iso_or_epoch(value) -> Optional[str]:
     if value in (None, ""):
         return None
     if isinstance(value, (int, float)):
-        ts = float(value)
+        ts = _num(value)
+        if ts is None or ts <= 0:
+            return None
         if ts > 1e12:
             ts /= 1000.0
-        return _iso(ts)
+        try:
+            return _iso(ts)
+        except (OverflowError, OSError, ValueError):
+            return None
     s = str(value).strip()
     if not s:
         return None
-    if s.isdigit():
+    if s.isdecimal() and len(s) <= 16:
         return _parse_iso_or_epoch(int(s))
     try:
         import datetime as _dt
@@ -85,9 +91,12 @@ def _parse_iso_or_epoch(value) -> Optional[str]:
 
 
 def _num(value) -> Optional[float]:
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) and number >= 0 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -162,15 +171,16 @@ def _header(headers, name: str) -> Optional[str]:
 def _codex_window(used_pct, reset_after, window_min) -> Optional[dict]:
     used = _num(used_pct)
     reset = _num(reset_after)
-    if used is None and reset is None:
+    reset_at = _parse_iso_or_epoch(time.time() + reset) if reset is not None and reset <= 31_536_000 else None
+    if used is None and reset_at is None:
         return None
     out = {"supported": True}
     if used is not None:
         out["limit"] = 100
         out["used"] = round(used, 2)
         out["remaining"] = round(max(0.0, 100.0 - used), 2)
-    if reset is not None:
-        out["resetAt"] = _iso(time.time() + reset)
+    if reset_at is not None:
+        out["resetAt"] = reset_at
     wm = _num(window_min)
     if wm is not None:
         out["message"] = f"codex {int(wm)}m window"

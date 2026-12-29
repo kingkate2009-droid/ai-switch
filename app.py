@@ -96,6 +96,14 @@ try:
 except Exception as _e:
     log.warning("Scheduler not started: %s", _e)
 
+try:
+    # Separate opt-in task engine; never enable or resume health checks here.
+    if os.environ.get('AI_SWITCH_NO_TASK_SCHEDULER', '').lower() not in ('1', 'true', 'yes'):
+        from core.scheduled_tasks import start as start_task_scheduler
+        start_task_scheduler()
+except Exception as _e:
+    log.warning('Task scheduler not started: %s', _e)
+
 # Optional local access token (empty = disabled)
 _AUTH_EXEMPT_PREFIXES = (
     "/api/version",
@@ -183,6 +191,18 @@ def _check_read_only():
         "error": "Read-only mode is enabled. Disable it in Settings to make changes.",
         "read_only": True,
     }), 403
+
+
+@app.before_request
+def _scheduled_task_origin_guard():
+    # Directory browsing and billable task controls are same-origin JSON APIs.
+    # Keep CLI clients (no Origin) available, reject cross-site browser calls.
+    if request.path.startswith(('/api/scheduled-tasks', '/api/gateway/alias', '/api/models/guard')) and request.method not in ('GET', 'HEAD', 'OPTIONS'):
+        if (request.headers.get('Sec-Fetch-Site') == 'cross-site'
+                or (request.headers.get('Origin') and request.headers['Origin'] != request.host_url.rstrip('/'))):
+            return jsonify(error='origin_not_allowed'), 403
+        if request.method in ('POST', 'PUT') and not request.is_json:
+            return jsonify(error='json_required'), 415
 
 
 @app.errorhandler(404)
@@ -468,6 +488,19 @@ def api_backend_provider_import(name):
     return response
 
 
+@app.route('/api/tool-profiles', methods=['GET', 'POST'])
+def api_tool_profiles():
+    from core import tool_profiles
+    try:
+        if request.method == 'GET':
+            return jsonify(tool_profiles.catalog())
+        return jsonify(tool_profiles.change(request.get_json(silent=True)))
+    except tool_profiles.Conflict as exc:
+        return jsonify(error=str(exc)), 409
+    except (ValueError, OSError, TypeError):
+        return jsonify(error='invalid_or_unavailable_profile'), 400
+
+
 @app.route("/api/backends/<name>/sync-config", methods=["PUT"])
 def api_save_backend_sync_config(name):
     adapter = get_backend(name)
@@ -476,8 +509,11 @@ def api_save_backend_sync_config(name):
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify({'error': 'JSON object required'}), 400
+    from core.tool_profiles import owns
+    if owns(adapter.name) and ('gateway_sync' in body or body.get('disabled')):
+        return jsonify(error='restore_profile_first'), 409
     from core.data import get_backend_config, save_backend_config
-    config = get_backend_config(adapter.name)
+    config = dict(get_backend_config(adapter.name))
     if 'gateway_sync' in body:
         from core.gateway_sync import normalize_config, plan
         try:
@@ -776,6 +812,7 @@ def _slim_key_for_list(key: dict) -> dict:
             for model_id, record in qs.items():
                 summary = dict(record) if isinstance(record, dict) else {}
                 summary.pop("results", None)
+                summary.pop("_regression_state", None)
                 summaries[str(model_id)] = summary
             out["quality_scores"] = summaries
     # Never send full secrets larger than needed — UI masks anyway
@@ -849,7 +886,44 @@ def _slim_vendor_for_list(vendor: dict) -> dict:
     # Never echo the vendor-level system access token; expose a presence flag.
     if "access_token" in out:
         out["access_token_set"] = bool(str(out.pop("access_token") or "").strip())
+    accounts = out.get("checkin_accounts")
+    if isinstance(accounts, list):
+        # Login credentials are never returned from general vendor endpoints.
+        out["checkin_accounts"] = [{k: value for k, value in account.items()
+                                    if k not in ("password", "_secrets_locked")}
+                                   for account in accounts if isinstance(account, dict)]
     return out
+
+
+def _public_checkin_account(account):
+    allowed = ('url', 'username_selector', 'password_selector', 'submit_selector', 'identity_selector')
+    login = account.get('login') if isinstance(account, dict) else None
+    result = {key: account[key] for key in ('id', 'name', 'username', 'enabled', 'created_at',
+                                           'checkin_log', 'checkin_last')
+              if isinstance(account, dict) and key in account}
+    if isinstance(login, dict):
+        result['login'] = {key: login[key] for key in allowed if isinstance(login.get(key), str)}
+    return result
+
+
+@app.after_request
+def _protect_checkin_account_credentials(response):
+    # Legacy create/archive/merge routes may return raw vendor dictionaries.
+    # Scrub every ordinary JSON API response, not just the vendor detail view.
+    if (response.is_json and request.path.startswith('/api/')
+            and request.path not in ('/api/backup/export', '/api/profiles/export')):
+        from core.quality_regression import PRIVATE_FIELDS
+
+        def scrub(value):
+            if isinstance(value, list):
+                return [scrub(item) for item in value]
+            if isinstance(value, dict):
+                return {key: ([_public_checkin_account(row) for row in item if isinstance(row, dict)]
+                              if key == 'checkin_accounts' and isinstance(item, list) else scrub(item))
+                        for key, item in value.items() if key not in PRIVATE_FIELDS}
+            return value
+        response.set_data(app.json.dumps(scrub(response.get_json())))
+    return response
 
 
 @app.route("/api/vendors", methods=["GET"])
@@ -892,11 +966,15 @@ def _health_detail(row):
 @app.get('/api/vendors/summary')
 def api_vendor_summary():
     from core.providers import official_vendor_info
+    from core.vendor_activity import usage_ranking
     vendors, health = [], {}
     status = get_all_health_status() or {}
-    for v in get_vendors():
+    inventory = get_vendors()
+    activity = usage_ranking(v['id'] for v in inventory)
+    for v in inventory:
         item = {f: v[f] for f in ('id', 'name', 'provider', 'api_url', 'tags', 'vtype') if f in v}
         item.update(official_vendor_info(v), keys=[])
+        item['usage_activity'] = activity.get(str(v['id']), {'count': 0, 'last_used_at': ''})
         for k in v.get('keys') or []:
             ck = f"{v['id']}:{k['id']}"
             h = status.get(ck) or {}
@@ -1493,6 +1571,29 @@ def api_model_quality_targets():
     return jsonify({"count": len(targets), "targets": targets})
 
 
+@app.route('/api/prompt-updates', methods=['GET', 'PUT', 'POST'])
+def api_prompt_updates():
+    from core import prompt_updates as updates
+    if request.method == 'GET':
+        return jsonify(updates.status())
+    if is_read_only():
+        return jsonify(error='read_only'), 403
+    if request.method == 'POST':
+        if not updates.dispatch(manual=True):
+            return jsonify(error='Update already running'), 409
+        return jsonify(updates.status()), 202
+    try:
+        return jsonify(updates.configure(request.get_json(silent=True)))
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.get('/api/models/quality-questions')
+def api_quality_questions():
+    from core.quality_benchmarks import benchmark_catalog
+    return jsonify(benchmark_catalog())
+
+
 @app.route('/api/prompt-center', methods=['GET','POST'])
 @app.route('/api/prompt-center/<ident>', methods=['PUT','DELETE'])
 @app.post('/api/prompt-center/<ident>/apply')
@@ -1526,6 +1627,112 @@ def api_chat_export(kind):
     except ImportError:
         return jsonify(error='Install the document export dependencies in requirements.txt'),503
     return Response(raw, mimetype=mime, headers={'Content-Disposition':f'attachment; filename="reply.{kind}"','Cache-Control':'no-store'})
+
+
+@app.get('/api/scheduled-tasks')
+def api_scheduled_tasks():
+    from core.scheduled_tasks import tasks, _thread, TYPES
+    response = jsonify(items=tasks(summary=request.args.get('view') == 'summary'), scheduler_running=bool(_thread and _thread.is_alive()), prompt_mode='lines', task_types=TYPES)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
+@app.post('/api/scheduled-tasks')
+@app.put('/api/scheduled-tasks/<ident>')
+def api_scheduled_task_save(ident=None):
+    from core.scheduled_tasks import save, TaskError
+    try:
+        return jsonify(save(request.get_json(silent=True), ident)), 200 if ident else 201
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 404 if str(exc) == 'not_found' else 409 if str(exc) == 'task_running' else 400
+
+
+@app.get('/api/scheduled-tasks/<ident>')
+def api_scheduled_task_detail(ident):
+    from core.scheduled_tasks import task_detail, TaskError
+    try:
+        response = jsonify(task_detail(ident))
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 404
+
+
+@app.delete('/api/scheduled-tasks/<ident>')
+def api_scheduled_task_delete(ident):
+    from core.scheduled_tasks import delete, TaskError
+    try:
+        delete(ident)
+        return jsonify(ok=True)
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 404 if str(exc) == 'not_found' else 409
+
+
+@app.post('/api/scheduled-tasks/<ident>/pause')
+def api_scheduled_task_pause(ident):
+    from core.scheduled_tasks import pause, TaskError
+    try:
+        return jsonify(pause(ident))
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 404 if str(exc) == 'not_found' else 400
+
+
+@app.post('/api/scheduled-tasks/<ident>/run')
+def api_scheduled_task_run(ident):
+    from core.scheduled_tasks import run_now, TaskError
+    body = request.get_json(silent=True)
+    try:
+        return jsonify(run_now(ident, isinstance(body, dict) and body.get('cost_confirmed') is True,
+                               body.get('revision') if isinstance(body, dict) else None)), 202
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 404 if str(exc) == 'not_found' else 409
+
+
+@app.post('/api/scheduled-tasks/<ident>/resume')
+def api_scheduled_task_resume(ident):
+    from core.scheduled_tasks import resume_now, TaskError
+    body = request.get_json(silent=True)
+    try:
+        return jsonify(resume_now(ident, isinstance(body, dict) and body.get('cost_confirmed') is True,
+                                  body.get('uncertain_action', 'retry') if isinstance(body, dict) else 'retry',
+                                  body.get('expected_target') if isinstance(body, dict) else None,
+                                  body.get('revision') if isinstance(body, dict) else None)), 202
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 404 if str(exc) == 'not_found' else 409
+
+
+@app.post('/api/scheduled-tasks/<ident>/restart')
+def api_scheduled_task_restart(ident):
+    from core.scheduled_tasks import restart_now, TaskError
+    body = request.get_json(silent=True)
+    try:
+        return jsonify(restart_now(ident, isinstance(body, dict) and body.get('cost_confirmed') is True,
+                                   body.get('revision') if isinstance(body, dict) else None)), 202
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 404 if str(exc) == 'not_found' else 409
+
+
+@app.post('/api/scheduled-tasks/debug-step')
+def api_debug_workflow_step():
+    from core.scheduled_tasks import debug_step, TaskError
+    try:
+        response = jsonify(debug_step(request.get_json(silent=True)))
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 403 if str(exc) == 'read_only' else 400
+
+
+@app.post('/api/scheduled-tasks/directories')
+def api_scheduled_task_directories():
+    from core.scheduled_tasks import directories, TaskError
+    body = request.get_json(silent=True)
+    try:
+        response = jsonify(directories(body.get('path') if isinstance(body, dict) else None))
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+    except TaskError as exc:
+        return jsonify(error=str(exc)), 400
 
 
 @app.route("/api/chat/targets", methods=["GET"])
@@ -1619,6 +1826,23 @@ def api_model_quality_catalog():
                                        compact=request.args.get('view') == 'summary'))
 
 
+@app.get('/api/models/guard')
+def api_model_guard():
+    from core.model_guard import snapshot
+    return jsonify(snapshot()), 200, {'Cache-Control': 'no-store'}
+
+
+@app.post('/api/models/guard/release')
+def api_model_guard_release():
+    from core.model_guard import release
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not isinstance(body.get('id'), str) or not body['id']:
+        return jsonify(error='invalid_event'), 400
+    if not release(body['id']):
+        return jsonify(error='incident_changed'), 409
+    return jsonify(ok=True)
+
+
 @app.route("/api/vendors/<vendor_id>", methods=["DELETE"])
 def api_delete_vendor(vendor_id):
     v = get_vendor(vendor_id)
@@ -1627,7 +1851,7 @@ def api_delete_vendor(vendor_id):
     # Rebuild every installed backend from the post-delete system state.
     # Deleting through per-key callbacks used to let adapters see the vendor
     # while it was still present and could leave stale/fallback credentials.
-    reconcile_all()
+    reconcile_all_async()
     log_event("vendor.delete", vendor_id=vendor_id, name=(v or {}).get("name"))
     return jsonify({"success": True})
 
@@ -1650,7 +1874,7 @@ def api_archive_vendor(vendor_id):
     v = archive_vendor(vendor_id, archived=archived, archive_keys=not restore_keys)
     if not v:
         return jsonify({"error": "not found"}), 404
-    reconcile_all()
+    reconcile_all_async()
     log_event("vendor.archive", vendor_id=vendor_id, archived=archived, name=v.get("name"))
     return jsonify({"success": True, "vendor": v, "archived": archived})
 
@@ -1664,7 +1888,7 @@ def api_archive_key_route(vendor_id, key_id):
     k = archive_key(vendor_id, key_id, archived=archived)
     if not k:
         return jsonify({"error": "not found"}), 404
-    reconcile_all()
+    reconcile_all_async()
     log_event("key.archive", vendor_id=vendor_id, key_id=key_id, archived=archived)
     return jsonify({"success": True, "key": k, "archived": archived})
 
@@ -1799,7 +2023,7 @@ def api_create_key(vendor_id):
     skip_health = data.get("skip_health_check", False) or k.get("skip_health_monitoring")
     if skip_health:
         health = {"healthy": None, "error": "deferred"}
-        threading.Thread(target=reconcile_all, daemon=True).start()
+        reconcile_all_async()
         log_event("key.add", vendor_id=vendor_id, key_id=(k or {}).get("id"), name=(k or {}).get("name"))
         return jsonify({"key": _slim_key_for_list(k), "health": health}), 201
 
@@ -1874,6 +2098,8 @@ def api_check_key_health(vendor_id, key_id):
     quick = request.args.get("quick", "0") in ("1", "true", "yes")
     scan = request.args.get("scan_models", "1" if not quick else "0") not in ("0", "false", "no")
     health = check_key_health(vendor_id, key_id, scan_models_flag=scan, quick=quick)
+    if health.get('skipped') and health.get('skip_reason') == 'model_quarantined':
+        return jsonify(health)
     log_event("health.check", vendor_id=vendor_id, key_id=key_id, healthy=bool(health.get("healthy")), error=(health.get("error") or "")[:200], quick=quick)
     v = get_vendor(vendor_id)
     k = get_key(vendor_id, key_id)
@@ -2010,9 +2236,12 @@ def api_browser_checkin_extension_next():
 
 @app.route('/api/checkin/browser/jobs/<ident>/extension-update', methods=['POST'])
 def api_browser_checkin_extension_update(ident):
-    from core.browser_checkin import extension_update
+    from core.browser_checkin import extension_update, get_job
     if not request.is_json:
         return jsonify({'error': 'JSON body required'}), 415
+    job = get_job(ident)
+    if job and job.get('account_id'):
+        return jsonify({'error': 'isolated_account_job'}), 409
     result = extension_update(ident, request.get_json(silent=True))
     return (jsonify(result), 200) if result else (jsonify({'error': 'stale_or_invalid_update'}), 409)
 
@@ -2030,13 +2259,84 @@ def api_browser_checkin_start(vendor_id):
         return jsonify({'error': 'JSON body required'}), 415
     try:
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify({'error': 'json_required'}), 400
         key_id = body.get('key_id')
         if key_id is not None and not isinstance(key_id, (str, int)):
             return jsonify({'error': 'invalid_key_id'}), 400
-        return jsonify(start(vendor_id, str(key_id) if key_id is not None else None)), 202
+        account_id = body.get('account_id')
+        if account_id is not None and (not isinstance(account_id, str) or not account_id):
+            return jsonify({'error': 'invalid_account_id'}), 400
+        job = start(vendor_id, str(key_id) if key_id is not None else None, account_id)
+        if account_id:
+            from core.checkin_accounts import launch
+            launch(job['id'])
+        return jsonify(job), 202
     except ValueError as exc:
         code = str(exc)
         return jsonify({'error': code}), 409 if code == 'browser_busy' else 403 if code == 'read_only' else 409 if code in ('already_checked_in', 'vendor_unavailable') else 400
+
+
+@app.route('/api/vendors/<vendor_id>/checkin-accounts', methods=['GET', 'POST'])
+def api_vendor_checkin_accounts(vendor_id):
+    from core import data as data_store
+    from core.data import list_checkin_accounts, save_checkin_account
+    vendor = get_vendor(vendor_id)
+    if not vendor or vendor.get('archived'):
+        return jsonify({'error': 'vendor_not_found'}), 404
+    if request.method == 'GET':
+        accounts = list_checkin_accounts(vendor_id) or []
+        return jsonify({'accounts': [_public_checkin_account(row) for row in accounts]})
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': 'json_required'}), 400
+    status = data_store.secrets_status()
+    if not status.get('encrypt_keys_at_rest'):
+        return jsonify({'error': 'secrets_encryption_required'}), 409
+    if not status.get('unlocked'):
+        return jsonify({'error': 'secrets_vault_locked'}), 423
+    username, password = body.get('username'), body.get('password', '')
+    name, account_id = body.get('name', ''), body.get('id', '')
+    if not isinstance(account_id, str):
+        return jsonify({'error': 'invalid_account_id'}), 400
+    if not isinstance(username, str) or not isinstance(password, str) or not isinstance(name, str):
+        return jsonify({'error': 'invalid_account_fields'}), 400
+    if len(username.strip()) > 320 or len(password) > 4096 or len(name) > 120:
+        return jsonify({'error': 'account_field_too_long'}), 400
+    try:
+        from core.browser_checkin import jobs, ACTIVE
+        if account_id and any(job.get('account_id') == account_id and job.get('vendor_id') == vendor_id
+                              and job['status'] in ACTIVE for job in jobs()):
+            return jsonify({'error': 'account_busy'}), 409
+        account = save_checkin_account(vendor_id, str(account_id or ''), username=username,
+                                       password=password, name=name, login=body.get('login'))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except RuntimeError:
+        return jsonify({'error': 'secrets_vault_locked'}), 423
+    if account is None:
+        return jsonify({'error': 'vendor_not_found'}), 404
+    log_event('checkin.account.save', vendor_id=vendor_id, account_id=account.get('id'))
+    return jsonify({'account': _public_checkin_account(account)}), 200 if account_id else 201
+
+
+@app.route('/api/vendors/<vendor_id>/checkin-accounts/<account_id>', methods=['DELETE'])
+def api_vendor_checkin_account_delete(vendor_id, account_id):
+    from core.data import delete_checkin_account, list_checkin_accounts
+    if list_checkin_accounts(vendor_id) is None:
+        return jsonify({'error': 'vendor_not_found'}), 404
+    from core.browser_checkin import jobs, ACTIVE
+    if any(job.get('account_id') == account_id and job.get('vendor_id') == vendor_id
+           and job['status'] in ACTIVE for job in jobs()):
+        return jsonify({'error': 'account_busy'}), 409
+    try:
+        deleted = delete_checkin_account(vendor_id, account_id)
+    except RuntimeError:
+        return jsonify({'error': 'secrets_vault_locked'}), 423
+    if not deleted:
+        return jsonify({'error': 'account_not_found'}), 404
+    log_event('checkin.account.delete', vendor_id=vendor_id, account_id=account_id)
+    return jsonify({'success': True})
 
 
 @app.route('/api/checkin/browser/jobs/<ident>/cancel', methods=['POST'])
@@ -2176,123 +2476,92 @@ def api_key_consumption(vendor_id, key_id):
 def api_key_opencode_config(vendor_id, key_id):
     """Generate OpenCode config snippet for a single vendor/key pair.
 
-    Returns the JSON snippet the user can paste into opencode.jsonc (or auth.json
-    for built-in providers). One key = one independent provider for OpenCode.
+    Custom keys copy entries for provider (v1) or providers (v2, default).
+    An optional model_id restricts the export to a single inventory model.
+    Built-in providers copy a complete, strict JSON object for auth.json.
     """
-    import re as _re
     from backends.opencode import OpenCodeAdapter
-    from core.data import get_enabled_models
+    from core.data import model_id_of
+    from core.endpoints import pinned_openai_endpoint
+
+    version = request.args.get('version', 'v2')
+    if version not in ('v1', 'v2'):
+        return jsonify(error='Expected version v1 or v2'), 400
+    mid = request.args.get('model_id')
+    if mid is not None and (not mid.strip() or mid != mid.strip() or len(request.args.getlist('model_id')) != 1):
+        return jsonify(error='Expected one model_id'), 400
 
     v = get_vendor(vendor_id)
     k = get_key(vendor_id, key_id)
     if not v or not k:
         return jsonify({"error": "not found"}), 404
 
-    # Provider ids follow the OpenCode backend's naming rules:
-    #   base   = slug(vendor name)         (name-first, matches system vendors)
-    #   per-key = <base>-<key-name-slug>   (one provider per key)
-    base_pid = OpenCodeAdapter._provider_id(v)
+    if mid is not None and mid not in list_model_ids(k):
+        return jsonify(error='Model not found', code='model_unavailable'), 404
+    adapter = OpenCodeAdapter()
     pid = OpenCodeAdapter._key_provider_id(v, k)
-
     api_key = k.get("api_key", "")
-    api_url = v.get("proxy_target") or v.get("api_url") or ""
-    ep = (v.get("endpoint_type") or "openai").lower()
-    if (not ep or ep == "openai") and ("/anthropic" in (api_url or "").lower() or "api.anthropic.com" in (api_url or "").lower()):
-        ep = "anthropic"
-    from core.endpoints import pinned_openai_endpoint
-    pinned = pinned_openai_endpoint(v)
-    if pinned == 'openai_responses':
-        ep = 'responses'
-    elif ep not in ("anthropic", "google", "gemini"):
-        ep = "openai"
-
-    npm = OpenCodeAdapter._npm_for_endpoint(ep)
-    base_url = OpenCodeAdapter._normalize_base_url(api_url, ep) or "https://api.openai.com/v1"
-
-    _BUILTIN = {"openai", "anthropic", "google", "gemini", "deepseek", "openrouter", "groq", "xai", "mistral", "cohere", "together", "fireworks", "perplexity", "azure", "bedrock", "amazon-bedrock", "ollama", "deepinfra", "cerebras", "moonshot", "minimax", "nvidia", "huggingface", "vercel", "opencode", "github-copilot", "gitlab", "baseten", "helicone", "nebius", "venice", "zenmux", "zai", "zhipu"}
-    _DEFAULT_HOSTS = {"openai": "api.openai.com", "anthropic": "api.anthropic.com", "deepseek": "api.deepseek.com", "openrouter": "openrouter.ai", "groq": "api.groq.com", "xai": "api.x.ai", "google": "generativelanguage.googleapis.com", "gemini": "generativelanguage.googleapis.com", "opencode": "opencode.ai", "zai": "api.z.ai", "zhipu": "open.bigmodel.cn"}
-    is_zen = base_pid in ("opencode", "opencode-zen", "zen") or "opencode" in base_pid
-    default_host = _DEFAULT_HOSTS.get(base_pid, "")
-    is_default_url = bool(default_host) and default_host in api_url and not v.get("proxy_target")
-    is_custom = bool(pinned) or (not (base_pid in _BUILTIN and is_default_url) and not is_zen)
-
-    auth_entry = {pid: {"type": "api", "key": api_key}}
-
-    if not is_custom:
-        config_text = json.dumps(auth_entry, indent=2)
-        if not get_enabled_models(k) and not (k.get("models") or []):
-            config_text += "\n\n// No models configured. Add models manually or run health check."
+    auth = adapter._auth_entry(api_key)
+    if not adapter._is_custom(v):
+        auth_entry = {pid: auth}
         return jsonify({
             "vendor_id": vendor_id,
             "key_id": key_id,
             "provider_id": pid,
             "is_custom": False,
-            "config_text": config_text,
+            "config_text": json.dumps(auth_entry, indent=2),
             "auth_entry": auth_entry,
             "provider_block": None,
-        })
+        }), 200, {'Cache-Control': 'no-store'}
 
-    models_dict = {}
-    if not is_zen:
-        enabled = set(get_enabled_models(k))
-        for m in k.get("models") or []:
-            mid = m["id"] if isinstance(m, dict) else str(m)
-            if not mid:
-                continue
-            if enabled and mid not in enabled:
-                continue
-            models_dict[mid] = {"name": (k.get("model_aliases") or {}).get(mid) or mid}
-        if not models_dict:
-            for mid in enabled:
-                models_dict[str(mid)] = {"name": str(mid)}
-        if not models_dict and k.get("default_model"):
-            dm = str(k["default_model"])
-            if not enabled or dm in enabled:
-                models_dict[dm] = {"name": dm}
-
-    provider_block = {
-        "npm": npm,
-        "name": v.get("name") or base_pid,
-        "options": {
-            "baseURL": base_url,
-            "apiKey": api_key,
-            "_managed": OpenCodeAdapter.MANAGED_TAG,
-        },
-        "models": models_dict,
-    }
-    # Vendor custom request headers are carried into the generated provider so
-    # OpenCode sends them (User-Agent, originator, OpenAI-Beta, ...).
-    _vheaders = vendor_headers(v)
-    if _vheaders:
-        provider_block["options"]["headers"] = _vheaders
-
-    if pinned:
-        adapter = OpenCodeAdapter()
-        if not adapter.selected_model_endpoint(v, {'enabled': True}, 'default'):
-            return jsonify({'error': 'Incompatible vendor endpoint'}), 400
-        usable = set(adapter.models_for_sync(v, k))
-        provider_block['models'] = {mid: meta for mid, meta in models_dict.items() if mid in usable}
-        native = adapter.native_provider_block(provider_block)
-        return jsonify(vendor_id=vendor_id, key_id=key_id, provider_id=pid, is_custom=True,
-                       auth_entry=auth_entry, provider_snippet={pid: native}, provider_block=native,
-                       config_text=json.dumps({'providers': {pid: native}}, ensure_ascii=False, indent=2))
-
-    # Emit only this key's entry — no outer braces, no ``provider`` wrapper, no
-    # ``$schema`` — so it drops straight into the existing ``"provider"`` object
-    # of an opencode.jsonc that already defines other providers.
-    inner = json.dumps({pid: provider_block}, indent=2)
-    config_text = "\n".join(inner.splitlines()[1:-1])  # drop the wrapping { ... }
+    pinned = pinned_openai_endpoint(v)
+    if pinned and not adapter.selected_model_endpoint(v, {'enabled': True}, 'default'):
+        return jsonify({'error': 'Incompatible vendor endpoint'}), 400
+    if mid is not None:
+        # Explicit copy is independent of the sync checkboxes. Limit the source
+        # itself, including the implicit default, even during a forced sync.
+        inventory = [m for m in k.get('models') or [] if model_id_of(m) == mid]
+        k = dict(k, models=inventory or [mid], default_model=mid, sync_models=[mid])
+        # Only parked models need the same opt-out as an explicit push.
+        # Otherwise preserve fresh protocol probes, just like a whole-key copy.
+        if mid in (k.get('disabled_models') or []):
+            k['skip_health_monitoring'] = True
+        pid = adapter.model_provider_id(pid, mid)
+    blocks = adapter._build_provider_blocks(v, k, pid)
+    if not blocks:
+        if mid is not None:
+            return jsonify(error='No compatible OpenCode endpoint for this model', code='model_unavailable'), 400
+        # Allow copying a connection before its first inventory refresh.
+        api_url = v.get('proxy_target') or v.get('api_url') or ''
+        ep = (v.get('endpoint_type') or 'openai').lower()
+        if ep == 'openai' and ('/anthropic' in api_url.lower() or 'api.anthropic.com' in api_url.lower()):
+            ep = 'anthropic'
+        if pinned == 'openai_responses':
+            ep = 'responses'
+        base_url = adapter._normalize_base_url(api_url, ep) or 'https://api.openai.com/v1'
+        blocks[pid] = {'npm': adapter._npm_for_endpoint(ep), 'name': v.get('name') or adapter._provider_id(v),
+                       'models': {}, 'options': {'baseURL': base_url, 'apiKey': api_key, '_managed': adapter.MANAGED_TAG}}
+        adapter._apply_vendor_headers(blocks[pid], v)
+    convert = adapter.legacy_provider_block if version == 'v1' else adapter.native_provider_block
+    entries = {name: convert(block) for name, block in blocks.items()}
+    config_text = ',\n'.join(
+        f'{json.dumps(name, ensure_ascii=False)}: {json.dumps(block, ensure_ascii=False, indent=2)}'
+        for name, block in entries.items()
+    )
+    # Unversioned clients also consume the original structured fields.
+    snippets = entries if pinned or 'version' in request.args or mid is not None else blocks
 
     return jsonify({
         "vendor_id": vendor_id,
         "key_id": key_id,
         "provider_id": pid,
         "is_custom": True,
+        "version": version,
         "config_text": config_text,
-        "provider_snippet": {pid: provider_block},
-        "auth_entry": auth_entry,
-        "provider_block": provider_block,
-    })
+        "provider_snippet": snippets,
+        "auth_entry": {name: auth for name in blocks},
+        "provider_block": next(iter(snippets.values())),
+    }), 200, {'Cache-Control': 'no-store'}
 
 
 @app.route("/api/vendors/<vendor_id>/keys/<key_id>/check-models", methods=["POST"])
@@ -2311,15 +2580,18 @@ def api_check_key_quality(vendor_id, key_id):
         if payload is None and request.data:
             raise ValueError("Request body must be valid JSON")
         profile, repeats = quality_options(payload if payload is not None else {})
+        if profile == 'quick':
+            raise ValueError('Quick retired; choose standard, center or community')
+        selection = {'case_ids': payload['case_ids']} if profile == 'center' else {}
     except (ValueError, TypeError) as exc:
         return jsonify({"error": str(exc)}), 400
     if request.args.get("async") == "1":
         from core.quality_jobs import start_job
         try:
-            return jsonify(start_job(vendor_id, key_id, profile=profile, repeats=repeats)), 202
+            return jsonify(start_job(vendor_id, key_id, profile=profile, repeats=repeats, **selection)), 202
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 429
-    result = evaluate_key_quality(vendor_id, key_id, profile=profile, repeats=repeats)
+    result = evaluate_key_quality(vendor_id, key_id, profile=profile, repeats=repeats, **selection)
     log_event(
         "quality.check_key",
         vendor_id=vendor_id,
@@ -2332,20 +2604,26 @@ def api_check_key_quality(vendor_id, key_id):
 
 @app.route("/api/vendors/<vendor_id>/keys/<key_id>/models/<path:model_id>/quality", methods=["POST"])
 def api_check_model_quality(vendor_id, key_id, model_id):
+    from core.model_guard import blocked
+    if blocked(vendor_id, model_id):
+        return jsonify(error='model_quarantined'), 403
     try:
         payload = request.get_json(silent=True)
         if payload is None and request.data:
             raise ValueError("Request body must be valid JSON")
         profile, repeats = quality_options(payload if payload is not None else {})
+        if profile == 'quick':
+            raise ValueError('Quick retired; choose standard, center or community')
+        selection = {'case_ids': payload['case_ids']} if profile == 'center' else {}
     except (ValueError, TypeError) as exc:
         return jsonify({"error": str(exc)}), 400
     if request.args.get("async") == "1":
         from core.quality_jobs import start_job
         try:
-            return jsonify(start_job(vendor_id, key_id, model_id, profile=profile, repeats=repeats)), 202
+            return jsonify(start_job(vendor_id, key_id, model_id, profile=profile, repeats=repeats, **selection)), 202
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 429
-    result = evaluate_model_quality(vendor_id, key_id, model_id, profile=profile, repeats=repeats)
+    result = evaluate_model_quality(vendor_id, key_id, model_id, profile=profile, repeats=repeats, **selection)
     log_event(
         "quality.check_model",
         vendor_id=vendor_id,
@@ -2585,14 +2863,19 @@ def api_monitoring_task_command(source, task_id):
 
 @app.route("/api/vendors/<vendor_id>/keys/<key_id>/models/<path:model_id>/quality", methods=["GET"])
 def api_get_model_quality_report(vendor_id, key_id, model_id):
+    from core.model_quality import saved_quality_report
+
     vendor = get_vendor(vendor_id)
     key = next((item for item in (vendor or {}).get("keys") or [] if str(item.get("id")) == str(key_id)), None)
-    if not key:
+    if not key or key.get('archived') or vendor.get('archived'):
         return jsonify({"error": "Vendor or key not found"}), 404
     record = (key.get("quality_scores") or {}).get(model_id)
     if not isinstance(record, dict):
         return jsonify({"error": "Quality report not found"}), 404
-    return jsonify(record)
+    if (record.get('results') or record.get('response_models')) and not record.get('identity_evidence'):
+        from core.model_quality import identity_evidence, fingerprint_index
+        record = dict(record, identity_evidence=identity_evidence(model_id, record, fingerprint_index(get_vendors())))
+    return jsonify(saved_quality_report(vendor, key, model_id, record))
 
 
 @app.route("/api/vendors/<vendor_id>/keys/<key_id>/models/<path:model_id>/endpoints", methods=["GET"])
@@ -2625,7 +2908,7 @@ def api_check_model_endpoints(vendor_id, key_id, model_id):
     result = check_model_endpoints(vendor_id, key_id, model_id)
     if result.get("error"):
         return jsonify(result), 404
-    reconcile_all()
+    reconcile_all_async()
     return jsonify(result)
 
 
@@ -2823,7 +3106,7 @@ def api_health_monitor_status():
     from core.data import get_storage_status, get_vendors
     storage = get_storage_status()
     status = get_status(storage_status=storage)
-    if not (storage.get("responsive") and storage.get("readable")):
+    if status['state'] == 'storage_unavailable':
         return jsonify(status)
     health = get_all_health_status()
     keys = []
@@ -3641,7 +3924,12 @@ def api_backup_export():
         password = str(body.get("password") or "")
     else:
         password = str(request.args.get("password") or "")
-    payload = export_backup(password=password)
+    try:
+        payload = export_backup(password=password)
+    except RuntimeError as exc:
+        return jsonify({'error': str(exc)}), 423
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 409
     encrypted = is_encrypted_backup(payload)
     if encrypted:
         n_vendors = "?"
@@ -3952,6 +4240,46 @@ def api_gateway_state():
     data = gateway._load_data()
     groups = [dict(group, status=gateway.group_status(group, data)) for group in gateway.groups()]
     return jsonify(groups=groups, catalog=gateway.catalog(), cooldowns=list(gateway.cooldowns().values()), budgets=snapshot())
+
+
+@app.get('/api/gateway/plugins/usage')
+def api_plugin_usage():
+    from core import gateway
+    items = []
+    for trace in gateway.traces():
+        plugin = trace.get('plugin')
+        if plugin:
+            items.append(dict(at=trace.get('at'), status=trace.get('status'), id=plugin['id'],
+                              fields=plugin['fields'], model=trace.get('requested_model')))
+    return jsonify(items=items)
+
+
+@app.route('/api/gateway/plugins', methods=['GET', 'POST'])
+def api_gateway_plugins():
+    from core import gateway_plugins
+    if request.method == 'GET':
+        return jsonify(gateway_plugins.catalog())
+    if request.content_length and request.content_length > 8192:
+        return jsonify(error='manifest_too_large'), 413
+    try:
+        return jsonify(gateway_plugins.change(request.get_json(silent=True)))
+    except LookupError:
+        return jsonify(error='stale_revision'), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+
+
+@app.route('/api/gateway/alias', methods=['GET', 'POST'])
+def api_gateway_alias():
+    from core import gateway_alias
+    if request.method == 'GET':
+        return jsonify(history=gateway_alias.history())
+    try:
+        return jsonify(gateway_alias.change(request.get_json(silent=True)))
+    except LookupError:
+        return jsonify(error='stale_revision'), 409
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
 
 
 @app.route("/api/gateway/groups", methods=["POST"])
@@ -4693,8 +5021,10 @@ def _parse_sse_last_chunk(body_bytes):
 
 @app.route("/api/proxy/<path:subpath>", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 def api_proxy(subpath):
+    from core import model_guard
     auth = request.headers.get("Authorization", "")
     matched_vendor, matched_key = _match_vendor_key(auth)
+    target_vendor = matched_vendor
 
     # Forward to the vendor's actual API URL, not the proxy_target
     target_url = matched_vendor.get("api_url", "").rstrip("/") if matched_vendor else ""
@@ -4704,6 +5034,7 @@ def api_proxy(subpath):
             pt = v.get("proxy_target", "")
             if pt:
                 target_url = v.get("api_url", "").rstrip("/")
+                target_vendor = v
                 break
 
     if not target_url:
@@ -4718,13 +5049,18 @@ def api_proxy(subpath):
     url += "/" + sp
     headers = {k: v for k, v in request.headers if k.lower() not in ("host", "content-length")}
     req_body = request.get_data()
-    is_stream = request.headers.get("accept", "") == "text/event-stream" or \
-                (request.is_json and request.get_json(silent=True) or {}).get("stream")
-
-    model = ""
-    if request.is_json:
-        body_json = request.get_json(silent=True) or {}
-        model = body_json.get("model", "")
+    body_json = request.get_json(silent=True) or {}
+    if not isinstance(body_json, dict) or not isinstance(body_json.get('model', ''), str):
+        return jsonify(error='invalid_model'), 400
+    is_stream = request.headers.get('accept', '') == 'text/event-stream' or body_json.get('stream') is True
+    model = body_json.get('model', '').strip()
+    if '/models/' in '/' + sp and sp.lower().endswith((':generatecontent', ':streamgeneratecontent')):
+        model = ('/' + sp).split('/models/', 1)[1].split(':', 1)[0]
+    if request.method == 'POST' and sp.rstrip('/').endswith(('chat/completions', 'messages', 'responses')) and not model:
+        return jsonify(error='invalid_model'), 400
+    inspector = model_guard.Inspector(target_vendor['id'], (matched_key or {}).get('id', ''), model, 'proxy') if model else None
+    if inspector and model_guard.blocked(target_vendor['id'], model):
+        return jsonify(error='model_quarantined'), 403
 
     t0 = datetime.now()
     try:
@@ -4739,27 +5075,30 @@ def api_proxy(subpath):
         )
         elapsed_ms = int((datetime.now() - t0).total_seconds() * 1000)
 
-        if not matched_vendor or not matched_key:
-            if is_stream:
-                def _passthrough():
-                    for chunk in r.iter_content(chunk_size=None):
-                        if chunk:
-                            yield chunk
-                return Response(_passthrough(), status=r.status_code, headers=dict(r.headers))
-            return Response(r.content, status=r.status_code, headers=dict(r.headers))
-
         ok = 200 <= r.status_code < 400
-        if is_stream:
+        resp_headers = {k: v for k, v in r.headers.items() if k.lower() not in ('content-length', 'content-encoding', 'transfer-encoding')}
+        response_type = r.headers.get('Content-Type', '').lower()
+        if 'text/event-stream' in response_type or (ok and is_stream and 'json' not in response_type):
             chunks = []
             def _recorded_stream():
-                for chunk in r.iter_content(chunk_size=None):
-                    if chunk:
-                        chunks.append(chunk)
+                nonlocal ok
+                source = r.iter_content(chunk_size=8192)
+                try:
+                    for chunk in (inspector.events(source) if inspector and ok else source):
+                        if matched_key:
+                            chunks.append(chunk)
                         yield chunk
-            resp = Response(_recorded_stream(), status=r.status_code, headers=dict(r.headers))
+                except model_guard.Blocked as exc:
+                    ok = False
+                    yield b'event: error\ndata: ' + json.dumps({'error': {'type': exc.code}}).encode() + b'\n\n'
+                finally:
+                    r.close()
+            resp = Response(_recorded_stream(), status=r.status_code, headers=resp_headers)
 
             @resp.call_on_close
             def _on_stream_done():
+                if not matched_key:
+                    return
                 full_body = b"".join(chunks)
                 last_chunk = _parse_sse_last_chunk(full_body)
                 if last_chunk:
@@ -4775,19 +5114,29 @@ def api_proxy(subpath):
                     )
             return resp
 
-        resp = Response(r.content, status=r.status_code, headers=dict(r.headers))
+        if inspector and ok and (r.content.lstrip().startswith((b'{', b'[')) or 'json' in response_type):
+            try:
+                obj = json.loads(r.content)
+                for item in obj if isinstance(obj, list) else [obj]:
+                    inspector.inspect(item)
+                inspector.finish()
+            except model_guard.Blocked as exc:
+                return jsonify(error=exc.code), 403
+        resp = Response(r.content, status=r.status_code, headers=resp_headers)
+        if not matched_key:
+            return resp
         _record_proxy_usage(
             matched_vendor, matched_key, r.content, elapsed_ms,
             model=model, status_code=r.status_code, success=ok,
         )
         return resp
-    except Exception as e:
+    except Exception:
         if matched_vendor and matched_key:
             _record_proxy_usage(
-                matched_vendor, matched_key, json.dumps({"error": str(e)}).encode(),
+                matched_vendor, matched_key, b'{"error":"proxy_error"}',
                 0, model=model, status_code=502, success=False,
             )
-        return jsonify({"error": str(e)}), 502
+        return jsonify(error='proxy_error'), 502
 
 
 # ── Settings ───────────────────────────────────────────────
@@ -4874,6 +5223,14 @@ def api_update_settings():
             data["pricing"] = normalize_user_pricing(data["pricing"])
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+    # Legacy clients send notification names as a comma-separated string.
+    if isinstance(data.get('notify_events'), str):
+        data['notify_events'] = [name.strip() for name in data['notify_events'].split(',') if name.strip()]
+    from core.data import validate_settings
+    try:
+        validate_settings(data)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     # normalize types
     if "health_check_enabled" in data:
         data["health_check_enabled"] = bool(data["health_check_enabled"])
@@ -4937,10 +5294,6 @@ def api_update_settings():
     if "notify_events" in data:
         from core.notify import EVENT_CATALOG
         raw = data.get("notify_events")
-        if isinstance(raw, str):
-            raw = [x.strip() for x in raw.split(",") if x.strip()]
-        if not isinstance(raw, list):
-            raw = list(EVENT_CATALOG)
         data["notify_events"] = [str(e) for e in raw if str(e) in EVENT_CATALOG]
     s = update_settings(**data)
     if "pricing" in data:
@@ -5005,7 +5358,8 @@ def api_set_pricing():
 @app.route("/api/lang", methods=["POST"])
 def api_set_lang():
     data = request.get_json() or {}
-    lang = data.get("lang", "en")
+    from core.i18n import canonical_lang
+    lang = canonical_lang(data.get("lang", "en"))
     if lang not in SUPPORTED_LANGS:
         lang = "en"
     # Return fresh locale pack so client can hot-update without full reload
@@ -5532,6 +5886,8 @@ if __name__ == "__main__":
 
     _access = resolve_access_token(host)
 
+    from core.data import start_wal_maintenance
+    start_wal_maintenance()
     for _ in range(20):
         try:
             url = f"http://127.0.0.1:{port}"

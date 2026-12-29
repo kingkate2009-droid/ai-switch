@@ -12,6 +12,7 @@ live here so health checks and backend adapters cannot drift apart.
 from __future__ import annotations
 
 import time
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Iterable
 
@@ -237,11 +238,42 @@ def expand_endpoint_values(values: Iterable[str] | str | None) -> list[str]:
     return out
 
 
+def audio_model_task(model_id: str) -> str:
+    """Infer a speech task, not an API contract or successful generation.
+
+    Generic audio, music, voice effects and realtime sessions are not file TTS
+    or transcription. Keep this directional so Whisper never becomes a voice.
+    """
+    name = str(model_id or '').strip().lower().split('/')[-1]
+    audio_context = any(hint in name for hint in (
+        'audio', 'speech', 'voice', 'asr', 'stt', 'transcri', 'tts', 'whisper', 'voxtral',
+    )) or re.match(r'gpt-(?:(?:4o(?:-mini)?|mini)-)?(?:realtime|live)(?:$|[-_.:])', name)
+    if audio_context and re.search(r'(?:^|[-_.:])(?:realtime|live|stream)(?:$|[-_.:\d])', name):
+        return 'realtime'
+    if 'whisper' in name and 'translat' in name:
+        return ''  # Preserve the separate audio/translations operation.
+    if (re.search(r'(?:^|[-_.:])(?:asr|stt|transcri\w*)(?:$|[-_.:\d])', name)
+            or re.match(r'whisper(?:$|[-_.:\d])', name)
+            or name.startswith('sensevoice') or 'speech-to-text' in name):
+        return 'transcribe'
+    if (re.search(r'(?:^|[-_.:])tts(?:$|[-_.:\d])', name)
+            or name.startswith(('melotts', 'indextts', 'chattts', 'cosyvoice',
+                                'fish-speech', 'voxcpm', 'orpheus'))
+            or 'text-to-speech' in name):
+        return 'speak'
+    if (re.match(r'gpt-(?:4o(?:-mini)?-audio|audio)(?:$|[-_.:])', name)
+            or (name.startswith(('stepaudio-', 'step-audio-')) and name.endswith('-chat'))):
+        return 'listen'
+    return ''
+
+
 def model_modality(model_id: str) -> str:
     """Heuristic modality for a model id: chat|image|video|audio|translation|other."""
     lower = str(model_id or "").strip().lower()
     if not lower:
         return "other"
+    if audio_model_task(lower) in ('speak', 'transcribe', 'realtime'):
+        return "audio"
     # Chat-first overrides: audio-named chat models (stepaudio-*-chat) stay chat
     if lower.endswith(("-chat", "-instruct", "-turbo")) and not any(
         k in lower for k in ("tts", "whisper", "dall-e", "dalle", "sora", "image-gen", "t2i", "t2v")
@@ -260,7 +292,9 @@ def model_modality(model_id: str) -> str:
             return "translation"
         return "audio"
     # Keyword anywhere (prefer more specific)
-    if any(h in lower for h in _VIDEO_HINTS) or "-video" in lower or lower.startswith("video-") or "-t2v" in lower:
+    if (any(h in lower for h in _VIDEO_HINTS if h != "kling")
+            or re.search(r"(?:^|[/\s_:.-])kling(?:$|[\d\s_:.-])", lower)
+            or "-video" in lower or lower.startswith("video-") or "-t2v" in lower):
         return "video"
     if any(h in lower for h in _IMAGE_HINTS) or "-image" in lower or lower.startswith("image-") or "-t2i" in lower:
         return "image"
@@ -363,6 +397,7 @@ def model_capability_record(vendor: dict | None, key: dict | None, model_id: str
     mid = str(model_id or "").strip()
     entry = _model_inventory_entry(key, mid)
     modality = model_modality(mid)
+    audio_task = audio_model_task(mid)
     declared_input = _normalise_modalities(entry.get("input_modalities"))
     if not declared_input and isinstance(entry.get("modalities"), dict):
         declared_input = _normalise_modalities(entry["modalities"].get("input"))
@@ -429,19 +464,21 @@ def model_capability_record(vendor: dict | None, key: dict | None, model_id: str
 
     input_modalities = list(declared_input)
     if not input_modalities:
-        input_modalities = ["text"] if modality in ("chat", "image", "video", "audio", "translation") else []
+        input_modalities = {
+            'speak': ['text'], 'transcribe': ['audio'], 'listen': ['text', 'audio'],
+        }.get(audio_task, ["text"] if modality in ("chat", "image", "video", "audio", "translation") else [])
         if image_input and "image" not in input_modalities:
             input_modalities.append("image")
     output_modalities = list(declared_output)
     if not output_modalities:
-        output_modalities = {
+        output_modalities = {'transcribe': ['text'], 'listen': ['text']}.get(audio_task) or {
             "image": ["image"], "video": ["video"], "audio": ["audio"],
         }.get(modality, ["text"] if modality == "chat" else [])
 
     inferred_media = {
         "image_generation": modality == "image",
         "video_generation": modality == "video",
-        "audio_generation": modality == "audio",
+        "audio_generation": modality == "audio" and audio_task not in ('transcribe', 'listen'),
         "translation": modality == "translation",
     }
     record = {
@@ -813,7 +850,7 @@ def _model_explicitly_failed(key: dict, model_id: str) -> bool:
     return False
 
 
-def effective_model_endpoints(vendor: dict, key: dict, model_id: str) -> list[str]:
+def effective_model_endpoints(vendor: dict, key: dict, model_id: str, *, verified_only: bool = False) -> list[str]:
     """Resolve the endpoints that may be used for one model.
 
     Priority:
@@ -859,6 +896,16 @@ def effective_model_endpoints(vendor: dict, key: dict, model_id: str) -> list[st
                 (not pinned or ep not in CHAT_ENDPOINTS or (ep == pinned and ep in candidates))]
     state = model_state(key, mid)
     mode = str(state.get("mode") or "auto").lower()
+
+    if verified_only:
+        # A quality check needs a successful probe for the exact wire format
+        # it will use. Sync heuristics and monitoring preferences do not qualify.
+        if not model_is_verified_usable(key, mid):
+            return []
+        checks = state.get("checks") or {}
+        return [ep for ep in permitted(state.get("selected" if mode == "manual" else "detected"))
+                if checks.get(ep, {}).get("healthy") is True
+                and _fresh_checked_at(checks[ep].get("checked_at"))]
 
     if mode == "manual":
         # Manual empty selection is intentional

@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer, read_config
 import json
 import os
 import subprocess
@@ -24,25 +25,19 @@ class ClineAdapter(BackendAdapter):
         return Path.home() / ".cline" / "config.json"
 
     def _load_secrets(self) -> dict:
-        if self._secrets_path.exists():
-            with open(self._secrets_path) as f:
-                return json.load(f)
-        return {}
+        return read_config(self._secrets_path)
 
     def _save_secrets(self, data: dict) -> None:
         self._secrets_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._secrets_path, "w") as f:
+        with atomic_writer(self._secrets_path, validate=True) as f:
             json.dump(data, f, indent=2)
 
     def _load_config(self) -> dict:
-        if self._config_path.exists():
-            with open(self._config_path) as f:
-                return json.load(f)
-        return {}
+        return read_config(self._config_path)
 
     def _save_config(self, data: dict) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._config_path, "w") as f:
+        with atomic_writer(self._config_path, validate=True) as f:
             json.dump(data, f, indent=2)
 
     def on_key_added(self, vendor: dict, key: dict) -> None:

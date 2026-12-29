@@ -35,8 +35,8 @@ def test_cost_uses_same_workload_and_never_substitutes_generic_price(inventory, 
 def test_quality_requires_existing_matching_suite_and_transport(inventory):
     d, _, keys, _ = inventory
     configured('quality')
-    n = len(select_cases('quick'))
-    good = dict(status='completed', suite_id=suite_id('quick', 1), score=60, endpoint='openai_chat', total=n, completed=n)
+    n = len(select_cases('standard'))
+    good = dict(status='completed', suite_id=suite_id('standard', 1), score=60, endpoint='openai_chat', total=n, completed=n)
     keys['1']['quality_scores'] = {'alpha': dict(good, score=98, suite_id='old')}
     keys['2']['quality_scores'] = {'beta': good}
     calls = []

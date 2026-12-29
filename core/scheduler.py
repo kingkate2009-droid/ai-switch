@@ -125,7 +125,7 @@ def run_health_check(
             max_round_seconds=1800 if source == "scheduled" else 0,
             progress_callback=_progress,
         )
-        _state["current_phase"] = "done"
+        _state["current_phase"] = "history"
         summary = summarize_results(results)
         elapsed_ms = int((_epoch() - started) * 1000)
         # compact per-key for history (no secrets / large model lists)
@@ -201,6 +201,7 @@ def run_health_check(
             pass
         return {"ok": False, "busy": False, "error": str(e), "summary": _state.get("last_summary")}
     finally:
+        _state['current_phase'] = 'done'
         _state["running_now"] = False
         _run_lock.release()
 
@@ -358,12 +359,8 @@ def get_status(*, storage_status: Optional[dict] = None) -> dict:
             settings = get_settings() or {}
         except Exception as exc:
             settings = {}
-            if storage_status is None:
-                storage_status = {
-                    "responsive": False,
-                    "readable": False,
-                    "error": str(exc)[:200],
-                }
+            storage_available = False
+            storage_status = {**(storage_status or {}), 'readable': False, 'error': type(exc).__name__}
     enabled = bool(settings.get("health_check_enabled"))
     interval = int(settings.get("check_interval_seconds") or 300)
     if interval < 60:
@@ -371,8 +368,7 @@ def get_status(*, storage_status: Optional[dict] = None) -> dict:
     paused = _pause.is_set()
     alive = is_thread_alive()
     # derive human state
-    storage_unavailable = bool(storage_status is not None and not storage_available)
-    if storage_unavailable:
+    if not storage_available:
         state = "storage_unavailable"
     elif _state.get("running_now"):
         state = "running"
@@ -387,11 +383,11 @@ def get_status(*, storage_status: Optional[dict] = None) -> dict:
 
     return {
         "state": state,
-        "enabled": enabled,
+        "enabled": enabled if storage_available else None,
         "paused": paused,
         "thread_alive": alive,
         "running_now": bool(_state.get("running_now")),
-        "interval_seconds": interval,
+        "interval_seconds": interval if storage_available else None,
         "last_started_at": _state.get("last_started_at"),
         "last_finished_at": _state.get("last_finished_at"),
         "last_error": _state.get("last_error"),
@@ -400,6 +396,7 @@ def get_status(*, storage_status: Optional[dict] = None) -> dict:
         "next_run_at": _state.get("next_run_at") if enabled and not paused else None,
         "runs_count_session": int(_state.get("runs_count") or 0),
         "current_completed": int(_state.get("current_completed") or 0),
+        "current_phase": _state.get('current_phase'),
         "current_total": int(_state.get("current_total") or 0),
         "current_updated_at": _state.get("current_updated_at"),
         "thread_started_at": _state.get("thread_started_at"),

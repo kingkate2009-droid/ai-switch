@@ -10,6 +10,43 @@
    · hierarchy comes from size + weight + whitespace, never from colour noise
    ========================================================================== */
 
+/* Scheduled image tasks */
+.scheduled-layout { display:grid; grid-template-columns:minmax(0,1fr) minmax(290px,440px); gap:24px; align-items:start; }
+#scheduledForm [hidden], .scheduled-layout [hidden] { display:none; }
+#toolProfiles [hidden] { display:none; }
+#toolProfiles { padding: 12px; overflow-wrap: anywhere; }
+#toolProfiles summary { cursor: pointer; font-weight: 600; }
+#profileOptions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; margin: 12px 0; }
+#profileOptions select { display: block; width: 100%; }
+.scheduled-editor, .scheduled-card { min-width:0; padding:20px; background:var(--bg2); border:1px solid var(--border); border-radius:12px; overflow-wrap:anywhere; }
+.scheduled-card { margin-bottom:14px; }
+.scheduled-editor h3, .scheduled-card h3 { margin:0 0 12px; }
+.scheduled-card p { color:var(--text2); margin:8px 0; }
+.scheduled-editor label { display:block; margin:14px 0 6px; color:var(--text2); }
+.scheduled-editor :is(input:not([type=checkbox]),select,textarea) { display:block; width:100%; min-width:0; max-width:100%; padding:9px; border:1px solid var(--border-strong); border-radius:7px; background:var(--bg); color:var(--text); font:inherit; }
+.scheduled-editor textarea { resize:vertical; }
+.scheduled-path { display:flex; gap:8px; min-width:0; }
+.scheduled-actions { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.scheduled-editor .scheduled-enabled { display:flex; align-items:center; gap:8px; }
+.scheduled-run { border-top:1px solid var(--border); padding:8px 0; font-size:12px; }
+#scheduledDirectoryList { display:flex; flex-wrap:wrap; gap:6px; max-height:220px; overflow:auto; }
+#scheduledDirectoryPath { overflow-wrap:anywhere; }
+#scheduledError { color:var(--danger); overflow-wrap:anywhere; }
+#scheduledLibrary { margin-bottom:24px; }
+#scheduledLibrary .scheduled-actions { align-items:center; justify-content:space-between; }
+#scheduledLibrary [role=alert], #flowGraph [aria-invalid] { color:var(--danger); }
+#flowPresets { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr)); gap:8px; margin-top:12px; }
+#flowPresets button { display:block; text-align:left; height:auto; padding:12px; white-space:normal; }
+#flowPresets small { display:block; margin-top:5px; color:var(--text2); line-height:1.6; font-weight:400; }
+#flowGraph { display:grid; position:relative; padding-left:48px; grid-auto-rows:40px; align-items:center; }
+#flowGraph svg { position:absolute; inset:0; width:48px; height:100%; fill:none; stroke:var(--primary); stroke-width:1.5; pointer-events:none; }
+#flowGraph button { justify-content:space-between; height:34px; min-width:0; }
+#flowGraph button[draggable=true] { cursor:grab; }
+#flowGraph button[draggable=true]::before { content:'⠿'; color:var(--text3); }
+#flowGraph button[data-over] { border-color:var(--primary); background:var(--primary-dim); }
+#flowGraph small { margin-left:auto; pointer-events:none; }
+@media(max-width:1000px) { .scheduled-layout { grid-template-columns:minmax(0,1fr); } }
+
 /* Chat workspace */
 #view-chat { padding: 0; }
 .chat-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); height: 100dvh; min-height: 500px; }
@@ -292,6 +329,32 @@ pre,
   font-size: 0.94em;
 }
 
+.vendor-list-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.checkin-account-row {
+  border-bottom: 1px solid var(--border);
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+}
+.checkin-account-row .btn { margin: 0 6px 6px 0; }
+.vendor-list-tabs button {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 4px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.vendor-list-tabs button[aria-selected="true"] {
+  color: var(--primary);
+  background: var(--primary-dim);
+  border-color: var(--border);
+}
 button,
 input,
 select,
@@ -1871,7 +1934,7 @@ td.mono,
   background: none;
   color: var(--text3);
   cursor: pointer;
-  opacity: 0.5;
+  opacity: 1;
 }
 
 .vendor-fav-btn:hover,
@@ -4337,6 +4400,26 @@ tr.selected {
 .model-row-main .model-id {
   flex: 1 1 240px;
   min-width: 140px;
+}
+
+.model-id-copy {
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.model-id-copy svg {
+  margin-left: 5px;
+  vertical-align: middle;
+}
+
+.model-id-copy:hover,
+.model-id-copy:focus-visible {
+  background: var(--primary-dim);
+  color: var(--primary);
 }
 
 .model-health {

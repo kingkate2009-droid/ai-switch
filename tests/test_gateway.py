@@ -707,13 +707,13 @@ def test_context_constraint_survives_other_retryable_errors(inventory):
     {'type': 'response.output_item.added', 'item': {'type': 'function_call', 'call_id': 'call_1', 'name': 'lookup'}},
     {'candidates': [{'content': {'parts': [{'functionCall': {'name': 'lookup', 'args': {}}}]}}]},
 ])
-def test_tool_call_output_commits_without_replay(inventory, event):
+def test_tool_call_commits_without_replay_but_incomplete_call_is_withheld(inventory, event):
     d = inventory[0]; group(); calls = []
     source = Upstream(chunks=[b'data: ' + json.dumps(event).encode() + b'\n\n', RuntimeError('interrupted')],
                       headers={'Content-Type': 'text/event-stream'})
     response = run(d, lambda member, *args: calls.append(member['key_id']) or source, stream=True)
     output = response.get_data()
-    assert b'lookup' in output and b'gateway_stream_error' in output
+    assert b'lookup' not in output and b'gateway_stream_error' in output
     assert calls == ['1'] and source.closed
 
 

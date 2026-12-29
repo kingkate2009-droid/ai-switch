@@ -59,6 +59,8 @@ if __name__ == "__main__":
 
     if os.environ.get("AI_SWITCH_OPEN_BROWSER", "1").lower() in ("1", "true", "yes"):
         threading.Timer(0.8, _open_browser, args=(url,)).start()
+    from core.data import start_wal_maintenance
+    start_wal_maintenance()
     try:
         app.run(host=host, port=port, debug=False, threaded=True, use_reloader=False)
     except OSError as e:

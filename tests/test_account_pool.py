@@ -79,11 +79,80 @@ def test_recovery_time_unknown_if_any_exhausted_window_has_no_reset():
     assert result["recovery_at"] is None
 
 
+def test_last_exhausted_window_controls_recovery_and_elapsed_values_are_unknown():
+    item = account('dual', quota=quota(0, reset_at=1800000000))
+    item['quota']['windows']['sevenDay'] = dict(supported=True, remaining=0, resetAt=1900000000000)
+    other = account('other', quota=quota(0, reset_at=1950000000))
+    other['quota']['windows']['sevenDay'] = dict(supported=True, remaining=99)
+    ranked = account_pool.rank_accounts([other, item], now=1700000000)
+    assert [row['next_reset_at'] for row in ranked] == [1900000000, 1950000000]
+    midway = account_pool.account_eligibility(item, now=1800000000)
+    assert not midway['eligible'] and midway['windows']['fiveHour']['state'] == 'unknown'
+    assert account_pool.account_eligibility(item, now=1900000000)['eligible']
+    ranked = account_pool.rank_accounts([account('old', quota=quota(99, reset_at=1800000000)),
+                                         account('current', quota=quota(1))], now=1800000001)
+    assert ranked[0]['id'] == 'current'
+
+
+@pytest.mark.parametrize('invalid', [True, False, 'nan', 'inf', 10**400])
+def test_malformed_quota_cannot_invent_a_balance_or_deadline(invalid):
+    from core import account_quota
+    assert account_quota._codex_window(invalid, invalid, invalid) is None
+    assert not account_quota._claude_window(dict(utilization=invalid, resets_at=invalid))['supported']
+    assert account_pool.account_eligibility(account('bad', quota=quota(invalid)))['windows']['fiveHour']['state'] == 'unknown'
+    assert account_pool.rank_accounts([account('broken', quota='not a snapshot')])[0]['quota_status'] == 'unknown'
+
+
 def test_non_finite_quota_values_remain_unknown():
     item = account("nan", quota=quota(float("nan")))
     result = account_pool.account_eligibility(item)
     assert result["eligible"] is True
     assert result["windows"]["fiveHour"]["state"] == "unknown"
+
+
+def test_local_recheck_precedes_recovery_when_two_windows_block(monkeypatch):
+    from types import SimpleNamespace
+
+    now = 1_800_000_000
+    monkeypatch.setattr(account_pool, 'time', SimpleNamespace(time=lambda: now))
+    item = account('dual', quota=quota(0, reset_at=now + 2))
+    item['quota']['windows']['sevenDay'] = dict(supported=True, remaining=0, resetAt=now + 9)
+    snapshot = account_pool.pool_snapshot([item])
+    assert snapshot['recheck_after_ms'] == 2000
+    assert snapshot['accounts'][0]['next_reset_at'] == now + 9
+    now += 2
+    snapshot = account_pool.pool_snapshot([item])
+    assert snapshot['recheck_after_ms'] == 7000 and snapshot['blocked'] == 1
+    now += 7
+    snapshot = account_pool.pool_snapshot([item])
+    assert snapshot['recheck_after_ms'] is None and snapshot['eligible'] == 1
+    assert snapshot['reasons'] == {'quota_unknown': 1}
+    plan = account_pool.selection_plan([item, account('tiny', quota=quota(.01))], provider='codex')
+    assert plan['selected']['id'] == 'tiny'
+    assert plan['candidates'][0]['eligibility'] == snapshot['accounts'][0]['eligibility']
+
+
+@pytest.mark.parametrize('status', ['unknown', None, 'stale'])
+def test_non_authoritative_snapshots_cannot_block_or_promote(status):
+    item = account('old', quota=quota(0, reset_at=4102444800))
+    item['quota']['status'] = status
+    item['quota']['windows']['sevenDay'] = dict(supported=True, remaining=99)
+    snapshot = account_pool.pool_snapshot([item])
+    assert snapshot['recheck_after_ms'] is None and snapshot['eligible'] == 1
+    assert snapshot['reasons'] == {'quota_unknown': 1}
+    assert all(w['state'] == 'unknown' for w in snapshot['accounts'][0]['eligibility']['windows'].values())
+
+
+def test_invalid_percent_or_reset_never_invents_capacity_or_recovery():
+    invalid = account('invalid', quota=quota(101))
+    blocked = account('blocked', quota=quota(0, reset_at=1e100))
+    disabled = account('disabled', status='disabled', quota=quota(50))
+    snapshot = account_pool.pool_snapshot([invalid, blocked, disabled])
+    assert snapshot['recheck_after_ms'] is None
+    assert snapshot['reasons'] == {'quota_unknown': 1, 'quota_exhausted': 1, 'account_disabled': 1}
+    rows = {r['id']: r for r in snapshot['accounts']}
+    assert rows['blocked']['next_reset_at'] is None
+    assert rows['disabled']['eligibility']['windows']['fiveHour']['remaining'] == 50
 
 
 def test_error_snapshot_does_not_reuse_stale_exhausted_windows():

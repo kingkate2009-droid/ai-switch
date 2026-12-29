@@ -69,7 +69,7 @@ def test_due_round_prioritizes_old_work_and_skips_vendor_network(monkeypatch):
     monkeypatch.setattr(health, 'check_key_health', check)
     monkeypatch.setattr(backends, 'reconcile_all_async', lambda: None)
     monkeypatch.setattr(downstream, 'rebuild_all_downstream_routes', lambda: None)
-    monkeypatch.setattr(data, 'update_vendor', lambda *a, **kw: None)
+    monkeypatch.setattr(data, 'update_vendor_availability_bulk', lambda *a, **kw: None)
     monkeypatch.setattr(providers, 'check_vendor_availability', lambda v: availability.append(v['id']) or {})
     health.check_all_keys(only_due=True, concurrency=1)
     assert probes == ['new', 'old', 'recent']

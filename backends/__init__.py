@@ -14,8 +14,7 @@ _reconcile_lock = threading.Lock()
 _reconcile_request_lock = threading.Lock()
 _reconcile_requested = False
 _reconcile_worker: Optional[threading.Thread] = None
-_pending_vendor_ids: list = []
-_pending_key_ids: list = []
+_pending_scope = None
 
 # Thread-local reconcile scope: when set (list of vendor ids), only those
 # vendors are written to backends. None = all vendors (default).
@@ -91,48 +90,32 @@ def reconcile_all_async(vendor_ids=None, key_ids=None, model_ids=None) -> None:
     ``key_ids``: when given (list of "vid:kid"), only those keys are written.
     ``model_ids``: when given, only those models are synced (best-effort).
     """
-    global _reconcile_requested, _reconcile_worker, _pending_vendor_ids, _pending_key_ids
-    vendor_ids, key_ids, model_ids = normalize_push_scope(vendor_ids, key_ids, model_ids)
+    global _reconcile_requested, _reconcile_worker, _pending_scope
+    scope = normalize_push_scope(vendor_ids, key_ids, model_ids)
+    requested = tuple({str(x) for x in values or [] if x} or None for values in scope)
     with _reconcile_request_lock:
-        ids = [str(v) for v in (vendor_ids or []) if v]
-        kid_list = [str(k) for k in (key_ids or []) if k]
-        model_list = [str(m) for m in (model_ids or []) if m]
+        if _reconcile_requested:
+            requested = tuple(a | b if a and b else None for a, b in zip(_pending_scope, requested))
+        _pending_scope = requested
         _reconcile_requested = True
         if _reconcile_worker and _reconcile_worker.is_alive():
-            # An unscoped follow-up supersedes an earlier narrow request.
-            if not ids:
-                _pending_vendor_ids = None
-            elif _pending_vendor_ids is not None:
-                _pending_vendor_ids.extend(ids)
-            # An unscoped follow-up supersedes an earlier narrow request.
-            if not kid_list:
-                _pending_key_ids = None
-            elif _pending_key_ids is not None:
-                _pending_key_ids.extend(kid_list)
             return
 
         def _worker() -> None:
-            global _reconcile_requested, _reconcile_worker, _pending_vendor_ids, _pending_key_ids
+            global _reconcile_requested, _reconcile_worker, _pending_scope
             while True:
                 with _reconcile_request_lock:
                     if not _reconcile_requested:
                         _reconcile_worker = None
                         return
                     _reconcile_requested = False
-                    batch = None if _pending_vendor_ids is None else list(_pending_vendor_ids)
-                    _pending_vendor_ids = []
-                    key_batch = None if _pending_key_ids is None else list(_pending_key_ids)
-                    _pending_key_ids = []
-                # A later request may be broader than the first one. In that
-                # case do not retain the first request's key restriction.
-                reconcile_all(
-                    vendor_ids=None if batch is None else (batch or None),
-                    key_ids=None if key_batch is None else (key_batch or kid_list or None),
-                    model_ids=model_list or None,
-                )
+                    vendors, keys, models = (sorted(v) if v else None for v in _pending_scope)
+                    _pending_scope = None
+                try:
+                    reconcile_all(vendor_ids=vendors, key_ids=keys, model_ids=models)
+                except Exception:
+                    log.exception('Background reconcile failed')
 
-        _pending_vendor_ids = ids
-        _pending_key_ids = kid_list
         _reconcile_worker = threading.Thread(
             target=_worker,
             name="ai-switch-backend-reconcile",

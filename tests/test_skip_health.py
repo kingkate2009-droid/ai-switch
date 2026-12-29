@@ -121,7 +121,7 @@ def test_bulk_round_never_probes_skipped_keys():
         (health, "save_kv_payload"): health.save_kv_payload,
         (health, "load_kv_payload"): health.load_kv_payload,
         (backends, "reconcile_all_async"): backends.reconcile_all_async,
-        (data_mod, "update_vendor"): data_mod.update_vendor,
+        (data_mod, "update_vendor_availability_bulk"): data_mod.update_vendor_availability_bulk,
         (downstream_mod, "rebuild_all_downstream_routes"): downstream_mod.rebuild_all_downstream_routes,
         (providers_mod, "check_vendor_availability"): providers_mod.check_vendor_availability,
     }
@@ -133,7 +133,7 @@ def test_bulk_round_never_probes_skipped_keys():
     health.save_kv_payload = lambda key, payload: None
     health.load_kv_payload = lambda key: {}
     backends.reconcile_all_async = lambda: None
-    data_mod.update_vendor = lambda *a, **k: None
+    data_mod.update_vendor_availability_bulk = lambda *a, **k: None
     downstream_mod.rebuild_all_downstream_routes = lambda: None
     providers_mod.check_vendor_availability = lambda v: {}
     try:

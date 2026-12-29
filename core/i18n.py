@@ -29,8 +29,12 @@ _LANG_FILE = {
 }
 
 
+def canonical_lang(lang):
+    return lang.replace('_', '-') if isinstance(lang, str) else ''
+
+
 def _locale_path(lang: str) -> Path:
-    filename = _LANG_FILE.get(lang, "en")
+    filename = _LANG_FILE.get(canonical_lang(lang), "en")
     return _locales_dir() / f"{filename}.json"
 
 
@@ -81,11 +85,12 @@ def t(key: str, lang: str = "en", default: Optional[str] = None) -> str:
 
 
 def resolve_lang(accept_language: Optional[str], cookie_lang: Optional[str]) -> str:
+    cookie_lang = canonical_lang(cookie_lang)
     if cookie_lang and cookie_lang in SUPPORTED_LANGS:
         return cookie_lang
     if accept_language:
         for part in accept_language.split(","):
-            code = part.split(";")[0].strip()
+            code = canonical_lang(part.split(";")[0].strip())
             if code.startswith("zh-CN") or code.startswith("zh-Hans"):
                 return "zh-CN"
             if code.startswith("zh-TW") or code.startswith("zh-HK") or code.startswith("zh-Hant"):

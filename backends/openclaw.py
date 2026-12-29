@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer, read_config
 import json
 import logging
 import os
@@ -65,7 +66,7 @@ def _filter_openclaw_model_list(models, provider_id: str = "") -> list:
     out = []
     seen = set()
     for m in models or []:
-        mid = m["id"] if isinstance(m, dict) else m
+        mid = m.get("id") if isinstance(m, dict) else m
         if not mid or mid in seen:
             continue
         if _is_blocked_openclaw_model(str(mid), provider_id):
@@ -110,7 +111,7 @@ def _sanitize_openclaw_providers(providers: dict) -> dict:
             else:
                 # keep a placeholder so OpenClaw custom providers still validate
                 if any(_is_blocked_openclaw_model(
-                    (m["id"] if isinstance(m, dict) else m) or "", provider_id
+                    (m.get("id") if isinstance(m, dict) else m) or "", provider_id
                 ) for m in (models or [])):
                     # all models were blocked — use non-blocked default placeholder
                     entry["models"] = [{"id": "default", "name": "default"}]
@@ -153,35 +154,12 @@ class OpenClawAdapter(BackendAdapter):
 
     @staticmethod
     def _load_openclaw_config() -> dict:
-        if not OPENCLAW_CONFIG_PATH.exists():
-            return {}
-        with open(OPENCLAW_CONFIG_PATH) as f:
-            raw = f.read()
-        # AI Switch writes this file with ``json.dump``, so the strict JSON
-        # parser handles the common case in ~1ms. json5 is a pure-Python parser
-        # that is roughly two orders of magnitude slower on the same document
-        # and is only needed for hand-edited configs using json5 syntax.
-        try:
-            return json.loads(raw)
-        except Exception:
-            pass
-        try:
-            import json5
-            return json5.loads(raw)
-        except ImportError:
-            return json.loads(raw)
+        return read_config(OPENCLAW_CONFIG_PATH, json5_allowed=True)
 
     @staticmethod
     def _save_openclaw_config(cfg: dict) -> None:
-        OPENCLAW_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        tmpf = tempfile.NamedTemporaryFile(mode="w", dir=str(OPENCLAW_CONFIG_DIR), delete=False, suffix=".json")
-        try:
-            json.dump(cfg, tmpf, indent=2, ensure_ascii=False)
-            tmpf.close()
-            shutil.move(tmpf.name, OPENCLAW_CONFIG_PATH)
-        except Exception:
-            os.unlink(tmpf.name)
-            raise
+        with atomic_writer(OPENCLAW_CONFIG_PATH, validate=True, json5_allowed=True) as f:
+            json.dump(cfg, f, indent=2, ensure_ascii=False)
 
     @staticmethod
     def _load_agent_auth() -> dict:
@@ -284,6 +262,8 @@ class OpenClawAdapter(BackendAdapter):
         self._sync_key_to_openclaw(vendor, key)
 
     def on_key_updated(self, vendor: dict, key: dict) -> None:
+        if not vendor.get('provider') or not key.get('name') or not key.get('id'):
+            return
         if key.get("enabled", True):
             self._sync_key_to_openclaw(vendor, key)
         else:
@@ -302,6 +282,8 @@ class OpenClawAdapter(BackendAdapter):
             self._save_agent_models_config(get_vendors())
 
     def on_key_removed(self, vendor: dict, key: dict) -> None:
+        if not vendor.get('provider') or not key.get('name') or not key.get('id'):
+            return
         ocp_key = f"{vendor['provider']}@{key['name']}"
         self._remove_from_openclaw(ocp_key)
         old = f"{vendor['provider']}-{key['id']}"
@@ -309,7 +291,11 @@ class OpenClawAdapter(BackendAdapter):
             self._remove_from_openclaw(old)
 
     def on_vendor_removed(self, vendor: dict) -> None:
-        for k in vendor.get("keys", []):
+        if not vendor.get('provider'):
+            return
+        for k in vendor.get('keys') or []:
+            if not k.get('name') or not k.get('id'):
+                continue
             ocp_key = f"{vendor['provider']}@{k['name']}"
             self._remove_from_openclaw(ocp_key)
             old = f"{vendor['provider']}-{k['id']}"
@@ -330,7 +316,7 @@ class OpenClawAdapter(BackendAdapter):
         seen = set()
         has_inventory = False
         for m in models or []:
-            mid = m["id"] if isinstance(m, dict) else m
+            mid = m.get("id") if isinstance(m, dict) else m
             if not mid:
                 continue
             has_inventory = True
@@ -356,6 +342,8 @@ class OpenClawAdapter(BackendAdapter):
             return
 
         cfg = self._load_openclaw_config()
+        if not vendor.get('provider') or not key.get('name') or not key.get('id'):
+            return
         provider_id = vendor["provider"]
         key_name = key["name"]
         ocp_key = f"{provider_id}@{key_name}"
@@ -513,7 +501,7 @@ class OpenClawAdapter(BackendAdapter):
 
     def _get_api_type(self, provider_id: str) -> str:
         for v in get_vendors():
-            if v["provider"] == provider_id:
+            if v.get("provider") == provider_id:
                 return self._get_api_type_for_vendor(v)
         return "openai-completions"
 
@@ -530,7 +518,7 @@ class OpenClawAdapter(BackendAdapter):
             if entry.get("api"):
                 entries.append(entry)
             for m in entry.get("models", []):
-                mid = m["id"] if isinstance(m, dict) else m
+                mid = m.get("id") if isinstance(m, dict) else m
                 if not mid or mid in agg["models"]:
                     continue
                 if _is_blocked_openclaw_model(str(mid), provider_id):
@@ -637,10 +625,12 @@ class OpenClawAdapter(BackendAdapter):
         self._health_cache_snap = health_cache
         max_age = _health_max_age_hours()
         for v in vendors:
+            if not v.get('provider') or not v.get('id'):
+                continue
             pname = v["provider"]
             api_type = self._get_api_type_for_vendor(v)
             for k in v.get("keys", []):
-                if not k.get("enabled", True) or not k.get("api_key"):
+                if not k.get("name") or not k.get("id") or not k.get("enabled", True) or not k.get("api_key"):
                     continue
                 # Failed health checks must not remain in OpenClaw config, but an
                 # explicit per-key sync skips the verdict entirely.
@@ -710,7 +700,7 @@ class OpenClawAdapter(BackendAdapter):
                 api_type = self._get_api_type(pname)
                 provider_aggs[pname] = {"api": api_type, "models": {}, "baseUrl": "", "apiKey": ""}
             for m in entry.get("models", []):
-                mid = m["id"] if isinstance(m, dict) else m
+                mid = m.get("id") if isinstance(m, dict) else m
                 if not mid or _is_blocked_openclaw_model(str(mid), pname):
                     continue
                 provider_aggs[pname]["models"][mid] = {"id": mid, "name": mid}
@@ -755,12 +745,14 @@ class OpenClawAdapter(BackendAdapter):
         active_providers = set()
 
         for v in vendors:
+            if not v.get('provider') or not v.get('id'):
+                continue
             pname = v["provider"]
             api_url = v.get("proxy_target", "") or v.get("api_url", "")
             ocp_url = self._ocp_url(api_url, v.get("endpoint_type", "")) if api_url else ""
             api_type = self._get_api_type_for_vendor(v)
             for k in v.get("keys", []):
-                if not k.get("enabled", True) or not k.get("api_key"):
+                if not k.get("name") or not k.get("id") or not k.get("enabled", True) or not k.get("api_key"):
                     continue
                 if not self.should_sync(v, k):
                     continue
@@ -807,7 +799,7 @@ class OpenClawAdapter(BackendAdapter):
                 if pv.get("api"):
                     group_formats.add(pv.get("api"))
                 for m in pv.get("models", []):
-                    mid = m["id"] if isinstance(m, dict) else m
+                    mid = m.get("id") if isinstance(m, dict) else m
                     if not mid or mid in agg_models:
                         continue
                     if _is_blocked_openclaw_model(str(mid), pname):

@@ -257,7 +257,23 @@ verification before an adapter can be implemented.
 When multiple supported windows are exhausted, `next_reset_at` is exposed only
 if every exhausted window has a trustworthy reset time. Otherwise recovery time
 stays unknown, so the UI and future scheduler cannot imply a false recovery
-deadline. Known recovery times are ordered before unknown ones.
+deadline. Recovery uses the **last** reset among blocking windows: an earlier
+reset cannot clear a second exhausted window. At the reset boundary, the old
+remaining value (positive or zero) becomes unknown until a fresh snapshot.
+Blocked rows sort by recovery, not by unused quota in other windows.
+
+The Accounts table uses the same normalized `eligibility.windows` as the
+selection plan. A missing or unrecognized snapshot status cannot supply a
+balance. With no valid remaining percentage, the pool reports `quota_unknown`
+unless a more specific error or blocking reason applies. Unknown quota alone
+does not block an account. A positive balance below 0.01% displays as `<0.01%`.
+
+`pool.recheck_after_ms` is the delay until the **first** known balance changes
+window, or `null` if no such reset is known. While the Accounts page is open it
+uses that delay to read `GET /api/accounts` again. This re-evaluates stored
+data only. It never runs the quota probe, activates an account or dispatches a
+gateway request. The estimated recovery time is shown in the browser's local
+time zone and remains distinct from this earlier recheck.
 
 This does not yet attach OAuth credentials to gateway API-key members or perform
 automatic account rotation. Those steps remain provider-specific until each

@@ -27,6 +27,7 @@ Managed file shape (JSON):
 """
 from __future__ import annotations
 
+from backends._config_io import atomic_writer
 import json
 import os
 import platform
@@ -335,11 +336,14 @@ class TraeWorkAdapter(BackendAdapter):
                 "fallback": "~/.trae-work/ai-switch-models.json",
             },
         }
-        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        content = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
         for p in self._models_paths():
             try:
                 p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(text + "\n", encoding="utf-8")
+                if p.exists() and p.read_bytes() == content.encode('utf-8'):
+                    continue
+                with atomic_writer(p) as f:
+                    f.write(content)
             except OSError:
                 continue
 

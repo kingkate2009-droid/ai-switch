@@ -41,7 +41,8 @@ def dispatch_fusion(owner, body, client_socket, send, usage_callback):
         return jsonify(error={'message':str(exc)}), 400
     model = body['model']
     group, eligible = gw.candidates(owner, model, 'openai_chat')
-    if not group or group.get('allow_fusion') is not True or not eligible:
+    if (not group or group.get('allow_fusion') is not True or group.get('mask_contacts', False) is not False
+            or group.get('strategy') == 'intent' or not eligible):
         return jsonify(error={'message':'Fusion unavailable for this group'}), 403
     if len(answers)+1 > group['max_attempts']:
         return jsonify(error={'message':'Fusion exceeds group call limit'}), 400
@@ -70,6 +71,7 @@ def dispatch_fusion(owner, body, client_socket, send, usage_callback):
 
     def invoke(row, messages):
         nonlocal sent
+        from core.model_guard import Inspector, Blocked
         member = release = response = None
         name = row['model']; counts = {}
         tick = time.monotonic()
@@ -94,6 +96,8 @@ def dispatch_fusion(owner, body, client_socket, send, usage_callback):
                 settle = budget.admit(limits, sent==0, price)
                 sent += 1
             check()
+            inspector = Inspector.member(member, 'fusion')
+            inspector.check()
             row['upstream_protocol'] = 'openai_chat'
             response = send(member,payload,guard)
             row['http_status'] = response.status_code
@@ -109,6 +113,8 @@ def dispatch_fusion(owner, body, client_socket, send, usage_callback):
             gw._observe_attempt_usage(counts,obj,'openai_chat')
             if response.status_code != 200 or obj.get('error'):
                 row['status'] = 'upstream_error'; return
+            inspector.inspect(obj)
+            inspector.finish()
             choice = obj['choices'][0]; msg = choice['message']; text = msg.get('content')
             if (choice.get('finish_reason') not in ('stop',None) or msg.get('tool_calls') or msg.get('function_call')
                     or not isinstance(text,str) or not text.strip() or len(text)>32000):
@@ -118,6 +124,8 @@ def dispatch_fusion(owner, body, client_socket, send, usage_callback):
             check()
             row['status'] = 'success'
             return text
+        except Blocked as exc:
+            row['status'] = exc.code
         except budget.Denied as exc:
             row.update(status=exc.code, budget_scope=exc.scope, budget_reset_at=exc.reset)
         except (GatewayCancelled, TimeoutError, Timeout, TransportTimeout) as exc:

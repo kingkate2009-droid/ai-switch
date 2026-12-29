@@ -93,6 +93,7 @@ def read_rotation_history(provider: str) -> tuple[list[dict], float]:
     try:
         conn = sqlite3.connect(data.SQLITE_PATH.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.75)
         try:
+            data._configure_wal_close(conn)
             rows = conn.execute(
                 "SELECT completed_at, from_account_id, to_account_id "
                 "FROM account_rotation_history WHERE provider=? AND completed_at>? "

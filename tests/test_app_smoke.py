@@ -26,6 +26,7 @@ from isolation import HOME as _TMP_HOME
 os.environ["HOME"] = _TMP_HOME
 os.environ["USERPROFILE"] = _TMP_HOME
 os.environ["AI_SWITCH_NO_SCHEDULER"] = "1"
+os.environ["AI_SWITCH_NO_TASK_SCHEDULER"] = "1"
 os.environ["AI_SWITCH_OPEN_BROWSER"] = "0"
 os.environ["AI_SWITCH_NO_BROWSER"] = "1"
 os.environ.pop("AI_SWITCH_ACCESS_TOKEN", None)

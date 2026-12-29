@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import requests
 
 from backends.base import BackendAdapter, home_config_dir, home_data_dir, is_forced_key, provider_label
 from core.data import vendor_headers
+from core.model_efforts import model_reasoning
 
 log = logging.getLogger(__name__)
 
@@ -444,6 +446,13 @@ class OpenCodeAdapter(BackendAdapter):
         return f"{base}-{kslug}"
 
     @staticmethod
+    def model_provider_id(key_pid: str, mid: str) -> str:
+        # Separate pastes must coexist, even for IDs like lab/a and lab-a.
+        slug = re.sub(r'[^a-z0-9._-]+', '-', mid.lower()).strip('-')[:48]
+        suffix = hashlib.sha256(mid.encode()).hexdigest()[:10]
+        return f'{key_pid}-model-{slug}-{suffix}' if slug else f'{key_pid}-model-{suffix}'
+
+    @staticmethod
     def _npm_for_endpoint(endpoint_type: str) -> str:
         ep = (endpoint_type or "openai").lower()
         if ep == "anthropic":
@@ -462,6 +471,60 @@ class OpenCodeAdapter(BackendAdapter):
         return {'name': block['name'], 'package': '@opencode/ai/providers/' + cls._V2_PACKAGES[block['npm']],
                 'settings': {k: v for k, v in block['options'].items() if k != '_managed'},
                 'models': {mid: dict(meta, modelID=mid) for mid, meta in block['models'].items()}}
+
+    @staticmethod
+    def _legacy_variants(npm: str, mid: str, efforts: list[str]) -> dict:
+        """V1 merges these overrides with ProviderTransform.variants (v1.2.27)."""
+        model = mid.lower()
+        defaults = {'low', 'medium', 'high'}
+        if npm == '@ai-sdk/anthropic':
+            defaults = {'high', 'max'}
+            if any(name in model for name in ('opus-4-6', 'opus-4.6', 'sonnet-4-6', 'sonnet-4.6')):
+                defaults.update(('low', 'medium'))
+            variants = {level: ({'thinking': {'type': 'disabled'}} if level == 'none' else
+                                {'thinking': {'type': 'adaptive'}, 'effort': level}) for level in efforts}
+        elif npm == '@ai-sdk/google':
+            defaults = {'high', 'max'} if '2.5' in model else {'low', 'high'}
+            if '3.1' in model:
+                defaults.add('medium')
+            variants = {level: {'thinkingConfig': (
+                {'includeThoughts': False, 'thinkingBudget': 0} if level == 'none' else
+                {'includeThoughts': True, 'thinkingLevel': level})} for level in efforts}
+        else:
+            if npm == '@ai-sdk/openai':
+                if 'codex' in model:
+                    if '5.2' in model or '5.3' in model:
+                        defaults.add('xhigh')
+                elif model == 'gpt-5' or 'gpt-5-' in model:
+                    defaults.add('minimal')
+            variants = {level: {'reasoningEffort': level} for level in efforts}
+        # Omitting a default would leave it selectable on restricted relays.
+        if any(token in model for token in ('deepseek', 'minimax', 'glm', 'mistral', 'kimi', 'k2p5')):
+            defaults.clear()
+        elif 'grok' in model:
+            defaults = {'low', 'high'} if 'grok-3-mini' in model else set()
+        elif npm == '@ai-sdk/openai' and model == 'gpt-5-pro':
+            defaults.clear()
+        for level in sorted(defaults.difference(efforts)):
+            variants[level] = {'disabled': True}
+        return variants
+
+    @classmethod
+    def legacy_provider_block(cls, block: dict) -> dict:
+        """Export a user-owned V1 entry without changing the managed V2 source."""
+        models = {}
+        for mid, meta in block['models'].items():
+            model = models[mid] = {'id': mid, 'name': meta['name']}
+            reasoning = meta.get('capabilities', {}).get('reasoning')
+            if reasoning:
+                model['reasoning'] = reasoning['supported']
+                if reasoning['supported']:
+                    variants = cls._legacy_variants(block['npm'], mid, reasoning.get('effort', []))
+                    if variants:
+                        model['variants'] = variants
+        return {'name': block['name'], 'npm': block['npm'],
+                'options': {k: v for k, v in block['options'].items() if k != '_managed'},
+                'models': models}
 
     def _native_config(self, config: dict) -> dict:
         # Keep the adapter's legacy provider view for compatibility. Mirror only
@@ -494,33 +557,24 @@ class OpenCodeAdapter(BackendAdapter):
         return url + "/v1"
 
     @staticmethod
-    def _models_map(key: dict, include_all: bool = False) -> dict:
+    def _models_map(key: dict, include_all: bool = False, *, vendor=None) -> dict:
         """Model map for one provider block.
 
         ``include_all`` is used by an explicit per-key push: every fetched
         model is written, including ones a health check parked in
         ``disabled_models`` and ones excluded from ``sync_models``.
         """
-        from core.data import get_enabled_models
+        from core.data import get_enabled_models, list_model_ids, model_id_of
         out = {}
-        enabled = set(get_enabled_models(key))
-        for m in key.get("models") or []:
-            mid = m["id"] if isinstance(m, dict) else m
-            if not mid:
-                continue
-            mid = str(mid)
-            if not include_all and mid not in enabled:
-                continue
-            name = (key.get("model_aliases") or {}).get(mid) or (m.get("name", mid) if isinstance(m, dict) else mid)
+        inline = {model_id_of(m): m for m in key.get('models') or [] if isinstance(m, dict)}
+        for mid in (list_model_ids(key) if include_all else get_enabled_models(key)):
+            m = inline.get(mid, {})
+            name = (key.get("model_aliases") or {}).get(mid) or m.get('name') or mid
             out[mid] = {"name": str(name)}
-        if not out:
-            ids = [str(mid) for mid in (key.get("models") or [])] if include_all else list(enabled)
-            for mid in ids:
-                out[str(mid)] = {"name": str(mid)}
-        if not out and key.get("default_model"):
-            dm = str(key["default_model"])
-            if include_all or dm in enabled:
-                out[dm] = {"name": dm}
+            # Keep the controls on the managed source block too, so the V2
+            # mirror remains exactly reproducible across catalog revisions.
+            if controls := model_reasoning(vendor or {}, key, mid, m):
+                out[mid]['capabilities'] = {'reasoning': controls}
         return out
 
     @staticmethod
@@ -607,7 +661,9 @@ class OpenCodeAdapter(BackendAdapter):
         if (not ep or ep == "openai") and ("/anthropic" in (api_url or "").lower() or "api.anthropic.com" in (api_url or "").lower()):
             ep = "anthropic"
         base_url = self._normalize_base_url(api_url, ep)
-        models = dict(existing.get("models") or {}) if existing and existing.get("models") else self._models_map(key)
+        models = self._models_map(key, vendor=vendor)
+        if not models and existing and not key.get('models'):
+            models = dict(existing.get('models') or {})
         selected_endpoint = next(iter(models), "")
         if selected_endpoint:
             selected_endpoint = self.selected_model_endpoint(vendor, key, selected_endpoint)
@@ -668,8 +724,8 @@ class OpenCodeAdapter(BackendAdapter):
         Responses-only models use their own provider package.
         """
         forced = is_forced_key(str(vendor.get("id") or ""), str(key.get("id") or ""))
-        raw = self._models_map(key, include_all=forced)
-        usable = self.filter_model_ids(vendor, key, raw.keys())
+        raw = self._models_map(key, include_all=forced, vendor=vendor)
+        usable = self.models_for_sync(vendor, key)
         groups: dict[str, dict] = {}
         for mid in usable:
             family = self._endpoint_family(self.selected_model_endpoint(vendor, key, mid))

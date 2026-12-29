@@ -138,20 +138,21 @@ def _rates_table(force: bool = False):
 
 
 def _lookup_rates(model: str):
+    table = _rates_table()
+    return table.get(matching_price_key(model, table))
+
+
+def matching_price_key(model: str, table: dict) -> str | None:
+    """Identify the rate used by the estimator, excluding its generic fallback."""
     mid = (model or "").strip().lower()
     if not mid:
         return None
-    table = _rates_table()
     bare = mid.rsplit("/", 1)[-1]
-    exact = table.get(mid) or table.get(bare)
-    if exact is not None:
-        return exact
-    best = ""
-    matched = None
-    for key, rates in table.items():
-        if bare.startswith(key) and len(key) > len(best):
-            best, matched = key, rates
-    return matched
+    if mid in table:
+        return mid
+    if bare in table:
+        return bare
+    return max((k for k in table if bare.startswith(k)), key=len, default=None)
 
 
 def estimate_cost(

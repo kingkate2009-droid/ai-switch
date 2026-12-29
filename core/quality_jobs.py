@@ -29,8 +29,9 @@ def _expire():
             del _jobs[ident]
 
 
-def start_job(vendor_id, key_id, model_id=None, *, profile='quick', repeats=1):
-    identity = (vendor_id, key_id, model_id, profile, repeats)
+def start_job(vendor_id, key_id, model_id=None, *, profile='standard', repeats=1, case_ids=None):
+    case_ids = tuple(sorted(case_ids)) if case_ids is not None else None
+    identity = (vendor_id, key_id, model_id, profile, repeats, case_ids)
     with _lock:
         _expire()
         for job in _jobs.values():
@@ -56,6 +57,8 @@ def start_job(vendor_id, key_id, model_id=None, *, profile='quick', repeats=1):
         try:
             kwargs = dict(profile=profile, repeats=repeats, progress=progress, cancelled=job['_cancel'].is_set,
                           job_id=ident)
+            if case_ids is not None:
+                kwargs['case_ids'] = case_ids
             result = (evaluate_model_quality(vendor_id, key_id, model_id, **kwargs) if model_id is not None
                       else evaluate_key_quality(vendor_id, key_id, **kwargs))
             with _lock:

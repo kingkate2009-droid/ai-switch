@@ -2,6 +2,8 @@
 
 The Monitoring Center combines AI Switch's locally observable background work with external Agent status reports. It follows the session/run timeline and status API patterns used by [Langfuse](https://github.com/langfuse/langfuse) and [AgentOps](https://github.com/AgentOps-AI/agentops). It does not terminate arbitrary operating-system processes.
 
+While the Monitoring Center is visible, it refreshes sessions and tasks every five seconds, skipping overlapping requests. Engine discovery runs independently, with at most one scan in flight. A slow or failed scan affects only the engine panel; the map and task controls remain available.
+
 ## Authentication
 
 All `/api/monitoring/*` routes use the normal AI Switch access token: `Authorization: Bearer <token>` or `X-AI-Switch-Token`. Read-only mode rejects all POST operations.

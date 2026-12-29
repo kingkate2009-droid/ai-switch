@@ -6,7 +6,7 @@ AI Switch's quality check is a small, deterministic diagnostic suite for compari
 
 - **Community** sends 8 automatically graded Chinese community prompts. The prompt library's **社区热门测试** collection contains 20 prompts total; the other 12 are visual or proof tasks for chat and manual review. The community score averages only its populated dimensions (instruction, reasoning, math), and is not comparable to the six-dimension standard score.
 
-- **Quick** sends 12 requests: two tasks in each of instruction following, reasoning, math, structured output, context grounding, and code understanding.
+- **Prompt Center** defaults to all 44 standard questions. Choose individual graded prompts with `profile: "center"` and `case_ids` from `GET /api/models/quality-questions`. Repeats are 1 or 2. Only the prompt text goes upstream. The old Quick suite remains readable but new Quick requests are rejected.
 - **Standard** contains 44 Chinese tasks: 4 instruction, 14 reasoning, 12 math, 6 structured output, 6 grounding and 4 code tasks. Requests may stop early or include upstream retries.
 - **Two rounds** repeats the selected suite once and reports consistency. This doubles the requests.
 - The 0–100 score is the macro-average of the six category accuracies. A failed request stays in the denominator, so outages cannot inflate accuracy. Incomplete/truncated responses are not scored as correct.
@@ -25,6 +25,45 @@ HTTP 401/403/429 stops the rest of the suite immediately; three consecutive requ
 Prompts, expected values and clipped outputs are retained locally in the existing model-quality record for inspection. API keys, vendor headers, and upstream error bodies are not recorded. The report endpoint returns one report on demand; the model catalog returns summary data only. Retention follows the existing configuration-data storage and backup policy. These prompts contain synthetic examples and ask the model not to run code; no supplied code is executed by AI Switch.
 
 Estimated USD cost is shown only if all tasks completed, every response reports input and output token usage, no fallback retry occurred, and the local model price is known. Otherwise cost is unavailable, not zero. This estimate uses reference prices, not the provider's actual billing or group multiplier. The returned model name is an unverified metadata signal and never contributes to the score.
+
+## Reading quality regressions
+
+Open **Quality → Quality regressions** to see suspected drops and active alerts by provider, Key, and model, including alerts for Keys other than the one shown in the model directory. Expand an alert for the baseline score, report timestamps, point drops, and shared missed question IDs. **Open saved report** displays the latest saved report for that Key and model; if a different suite ran more recently, the comparison evidence still identifies the original suite and rounds.
+
+- The baseline is the average of two complete reports whose scores differ by at most 15 points. A question is baseline-stable only if both reports passed it on every round.
+- One drop of at least 15 points with at least two baseline-stable misses is suspected. Confirmation requires two consecutive reports each dropping at least 15 points and missing at least two of the **same** baseline-stable questions. Two consecutive reports less than 15 points below baseline clear the alert; the baseline is unchanged.
+- Community, Quick, Standard, and their one- and two-round variants keep separate evidence. Only reports with the same provider, Key, model, route, protocol, suite version, and request settings are comparable. Network errors, skips, truncation, retries, and overlapping runs cannot count as confirmation or recovery. Reported model names and fingerprints never affect regression evidence.
+- Route, credential, header, or protocol edits invalidate affected evidence even if reverted. Request settings or benchmark changes supersede the old comparison. Temporary availability failures alone do not clear a confirmed alert. Saved reports are still readable; historical reports without comparison data are not used to seed baselines.
+- The comparison is stored with the saved evaluation; report GETs only read it. Each Key/model retains at most six comparison cohorts, each with a fixed baseline, latest confirmation, and up to eight recent status entries. Private comparison state and its signing key are local only and are excluded from backups and profiles. This feature makes no additional upstream requests.
+
+## Reading model fingerprints
+
+Open **Quality → provider → report**. There is no extra model call. Each graded response (including a truncated one) with usable metadata contributes one observation. A system fingerprint matching only one model in local direct-provider reports on the same protocol takes precedence over the reported model string. The baseline must itself report the requested model name. A shared or absent fingerprint falls back to the reported name. Errors, skipped tasks and responses with neither signal do not vote. No votes means **insufficient evidence**. The report also counts conflicts, shared fingerprints and how many samples contributed. Existing detailed reports can be summarized on read without rewriting them.
+
+For example, if 9 of 12 observations uniquely match Luna while all 12 responses name Astra and the remaining three have no matching fingerprint, Luna has 75% of the observations, with nine conflicts. This is an empirical frequency, **not** a calibrated 75% chance that the provider actually served Luna. Names and system fingerprints can both be rewritten. Direct-provider detection is configuration-based, not attestation. A mismatch alone never triggers quarantine.
+
+Distinctive answer matches are shown separately: the same protocol, suite, version, settings, task and prompt must have complete answers from at least two direct models including the requested one. Only exact answers unique to one candidate count. Repeated trials are correlated; common benchmark answers are typically uninformative. No benchmark text is sent to any other model for this analysis.
+
+## Behavior monitor
+
+**Quality → Model behavior monitor** shows active quarantines and the latest 500 block/release events. The monitor checks observable structured calls for access to protected files or environment data, changes to system configuration, suspected sensitive transfers and certain external image links. It examines Chat Completions, Responses, Messages and Gemini output, including streamed argument fragments where supported. It holds tool frames until completion (gateway buffer limit 2 MiB); earlier ordinary text may already have streamed. Incomplete or oversized held output fails closed without treating a transport fault as a malicious model. Health checks inspect only data actually read by their bounded probe.
+
+A rule hit stops delivery, blocks subsequent AI Switch requests for the **provider and upstream model across keys**, and records time, event ID, action, provider ID, key ID, model, source and rule locally. No tool arguments, file paths, destination URLs, prompts or credential values are copied into the incident. Active blocks are independent of the event history, health flags, and sync preferences. Review the incident before selecting **Release**; only the current incident can be released. If SQLite cannot commit, delivery stops and the current process maintains an emergency block until release or restart.
+
+These rules can flag legitimate maintenance calls and cannot detect arbitrary obfuscation, private provider prompts or operations, requests made directly by an external client, or actions already executed upstream. The monitor is not an OS sandbox. Ordinary prose about sensitive files is not itself a tool invocation.
+
+## Reading the request timeline
+
+Expand a sample in the latest detailed report. Each `request_trace` entry corresponds to one client POST call, including an optional tool-declaration retry. Each starts a new clock (`started_at` in UTC). `headers_ms`, `first_body_ms` and `elapsed_ms` are cumulative offsets from that start, not durations to add together. Zero means the event happened in under a millisecond; absent means it was not observed. Skipped cases and older reports have no invented timestamps.
+
+| Last phase | What the client observed |
+| --- | --- |
+| `waiting_headers` | The POST did not return complete headers. This includes connection setup and waiting for the server. |
+| `waiting_body` | Headers and HTTP status arrived but no decoded body byte was delivered. |
+| `reading_body` | At least one decoded byte arrived before reading stopped. |
+| `body_complete` | The body finished, even if empty, rejected by HTTP status or invalid JSON. |
+
+The first body byte is measured at the application reader, not on the wire or at token generation. A status such as HTTP 200 can accompany a body timeout. To correlate a provider log, compare the timestamp and `request_ids` tags: for each `x-request-id` or `request-id` header, `sha256:` plus the first 16 lowercase hex characters of the SHA-256 of its UTF-8 value. New response fingerprints use the same tags. Only the provider or proxy can establish internal queue time and billing.
 
 ## Public project references
 
@@ -49,7 +88,7 @@ Estimated USD cost is shown only if all tasks completed, every response reports 
 
 ### 中文题库 v4（2026-11-22）
 
-原有 24 道题面及名称已中文化，另新增 20 道公开基准的中文翻译／改编题，合计 44 道。代码语法、JSON 字段名和特定输出标记保留技术原文。快速模式仍取每类前两道，共 12 道；标准模式覆盖全部 44 道，两轮为 88 道。六个维度仍等权，题量不同不改变维度权重。版本号和 suite_id 已更新，历史报告原样保留，比较时应选择同版本、同套件。
+原有 24 道题面及名称已中文化，另新增 20 道公开基准的中文翻译／改编题，合计 44 道。代码语法、JSON 字段名和特定输出标记保留技术原文。默认使用提示词中心 44 道质量题，两轮为 88 道。也可选择社区 8 题或勾选可自动评分题；自选题按题目 ID 排序，题目、答案或轮次变化时分开比较。六个维度仍等权，题量不同不改变维度权重。版本号和 suite_id 已更新，历史报告原样保留，比较时应选择同版本、同套件。
 
 - [GSM8K](https://github.com/openai/grade-school-math/tree/3101c7d5072418e28b9008a6636bde82a006892c)：test.jsonl 第 1–6 题，涵盖卖鸭蛋、布料、翻修房屋、冲刺距离、鸡饲料、第二件折扣。
 - [BIG-Bench Hard](https://github.com/suzgunmirac/BIG-Bench-Hard/tree/9ee07bd481feebf959a6b59d61ea57bdcf30964d)：boolean_expressions、date_understanding、dyck_languages、multistep_arithmetic_two、object_counting 各前两题；tracking_shuffled_objects_three_objects、logical_deduction_three_objects、web_of_lies、navigate 各第一题，共 14 道。
@@ -79,3 +118,7 @@ Pinned scoring/reporting sources used in the comparison:
 | Inspect AI | [accuracy.py](https://github.com/UKGovernmentBEIS/inspect_ai/blob/88eef6a234f8522dd7c0e5745c6a0e4f2486227e/src/inspect_ai/scorer/_metrics/accuracy.py) | Sample correctness aggregation and missing-answer handling |
 | EvalScope | [report.py](https://github.com/modelscope/evalscope/blob/6f1fde76b2f17b146a12fcde0ea560dbe5d5b206/evalscope/report/report.py) | Category summaries and report metadata |
 | LightEval | [evaluation_tracker.py](https://github.com/huggingface/lighteval/blob/b97a6533bec22c4184b88526366fdf5d73d502c9/src/lighteval/logging/evaluation_tracker.py) | Saved sample evidence and experiment identifiers |
+
+### 提示词中心定时更新
+
+在「定时任务」或「提示词中心」展开「更新技能和质量测试题」。启用后按北京时间每日检查一次，错过时间则在当天服务恢复时补查，另可立即更新。保留最近 14 次结果，每个来源最多 60 项。GitHub 仓库按主分支目录及文件摘要检查 Markdown；Puzzling 按新帖顺序筛选有采纳答案的数学题（人工观察）；Open Trivia DB 补充社区计算机选择题，随机抽样，并非按发布日期排列。外部技能仅展示 Markdown，核对后可另存副本。更新不启动模型评测。单一来源不可用时保留其旧内容并逐项显示错误。

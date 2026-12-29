@@ -23,7 +23,21 @@ USAGE_PATH = DATA_DIR / "usage.json"
 _OLD_DATA_DIR = Path.home() / ".openclaw-auto-manager"
 _OLD_DATA_PATH = _OLD_DATA_DIR / "data.json"
 _DATA_LOCK = threading.RLock()
+
+
+def _serialized_edit(fn):
+    """Serialize the entire read/modify/write cycle, not just individual I/O calls."""
+    from functools import wraps
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _DATA_LOCK:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
 _SQLITE_INIT_LOCK = threading.Lock()
+_WAL_START_LOCK = threading.Lock()
+_wal_thread = None
 _SQLITE_WRITE_LOCK = threading.RLock()
 _USAGE_LOCK = threading.RLock()
 _SQLITE_READY = False
@@ -39,6 +53,7 @@ def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
 
 _SQLITE_BUSY_TIMEOUT_MS = _env_int("AI_SWITCH_SQLITE_BUSY_TIMEOUT_MS", 5000, 250, 30000)
 _SQLITE_INIT_TIMEOUT_MS = _env_int("AI_SWITCH_SQLITE_INIT_TIMEOUT_MS", 1500, 250, 10000)
+_WAL_RETAIN_BYTES = 64 * 1024 * 1024
 # Parsed document memo. The main document is multi-MB (endpoint_capabilities
 # dominate), and hot paths such as backend reconcile call _load_data() hundreds
 # of times per push. Without this every call reopens SQLite and json.loads the
@@ -75,13 +90,97 @@ def _ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _configure_wal_close(conn):
+    # Short-lived workers should not attempt an exclusive WAL checkpoint at
+    # every last close. Keep SQLite's commit-time autocheckpoint and FULL sync.
+    option = getattr(sqlite3, 'SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE', None)
+    if option is not None and hasattr(conn, 'setconfig'):
+        conn.setconfig(option, True)
+
+
+def _trim_large_wal() -> bool:
+    """Best effort on the maintenance thread, never in a request or commit.
+
+    When every connection closes between writes SQLite can rebuild the WAL
+    index instead of reusing a fully checkpointed log. journal_size_limit
+    alone then does not reclaim the old high-water mark. Let SQLite decide
+    if the log can be reset; a busy reader or writer defers to the next pass.
+    """
+    wal = SQLITE_PATH.with_name(SQLITE_PATH.name + '-wal')
+    try:
+        if not _SQLITE_READY or not SQLITE_PATH.exists() or wal.stat().st_size <= _WAL_RETAIN_BYTES:
+            return False
+    except FileNotFoundError:
+        return False
+    conn = _sqlite_connection(timeout_ms=1)
+    try:
+        conn.execute('PRAGMA busy_timeout=0')
+        return conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone() == (0, 0, 0)
+    finally:
+        conn.close()
+
+
+def _maintain_wal(stop):
+    # Keep one idle handle on the service thread. With NO_CKPT_ON_CLOSE,
+    # otherwise every last close can force the next opener to rebuild the
+    # WAL index. Never keep a cursor, transaction or read snapshot open.
+    keeper = None
+    identity = None
+    try:
+        while not stop.is_set():
+            try:
+                if _SQLITE_READY and SQLITE_PATH.exists():
+                    st = SQLITE_PATH.stat()
+                    current = (st.st_dev, st.st_ino)
+                    if keeper is None or identity != current:
+                        if keeper is not None:
+                            keeper.close()
+                        keeper = _sqlite_connection(timeout_ms=1)
+                        keeper.execute('SELECT 1 FROM app_state LIMIT 1').fetchall()
+                        identity = current
+                    _trim_large_wal()
+            except (OSError, sqlite3.Error) as exc:
+                if keeper is not None:
+                    keeper.close()
+                    keeper = None
+                log.warning('SQLite WAL maintenance deferred: %s', type(exc).__name__)
+            stop.wait(60 if keeper is not None else 1)
+    finally:
+        if keeper is not None:
+            keeper.close()
+
+
+def start_wal_maintenance():
+    """Start only from the service entry point, not on import or in CLI tools."""
+    global _wal_thread
+    with _WAL_START_LOCK:
+        if _wal_thread is None or not _wal_thread.is_alive():
+            _wal_thread = threading.Thread(target=_maintain_wal, args=(threading.Event(),),
+                                           name='sqlite-wal-maintenance', daemon=True)
+            _wal_thread.start()
+        return _wal_thread
+
+
 def _sqlite_connection(*, configure: bool = False, timeout_ms: Optional[int] = None) -> sqlite3.Connection:
     _ensure_dirs()
     busy_ms = max(1, int(timeout_ms if timeout_ms is not None else _SQLITE_BUSY_TIMEOUT_MS))
     conn = sqlite3.connect(str(SQLITE_PATH), timeout=busy_ms / 1000, isolation_level=None)
+    try:
+        _configure_wal_close(conn)
+        _configure_connection(conn, busy_ms, configure)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _configure_connection(conn, busy_ms, configure):
     conn.execute(f"PRAGMA busy_timeout={busy_ms}")
     # synchronous is connection-local and does not require a schema lock.
     conn.execute("PRAGMA synchronous=FULL")
+    # Reclaim a large high-water mark on SQLite's next safe WAL reset. This
+    # is connection-local; active readers/transactions can still grow the log.
+    conn.execute(f"PRAGMA journal_size_limit={_WAL_RETAIN_BYTES}").fetchone()
     # Changing journal_mode is itself a locking operation. Do it once while
     # initializing the store instead of on every short-lived connection. A
     # process can still arrive during another process's first-time WAL switch,
@@ -94,10 +193,8 @@ def _sqlite_connection(*, configure: bool = False, timeout_ms: Optional[int] = N
                 break
             except sqlite3.OperationalError as exc:
                 if "locked" not in str(exc).lower() or time.monotonic() >= deadline:
-                    conn.close()
                     raise
                 time.sleep(0.025)
-    return conn
 
 
 def load_kv_payload(key: str, default=None):
@@ -233,6 +330,15 @@ def _ensure_sqlite() -> None:
             # a bounded lock error, never a half-initialized document.
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+            # Track document changes even from older writers and direct SQL.
+            conn.execute('CREATE TABLE IF NOT EXISTS document_revision (id INTEGER PRIMARY KEY, token BLOB NOT NULL)')
+            conn.execute('INSERT OR IGNORE INTO document_revision VALUES(1, randomblob(16))')
+            for event, condition in [('INSERT', "NEW.key='document'"), ('DELETE', "OLD.key='document'"),
+                                     ('UPDATE', "OLD.key='document' OR NEW.key='document'")]:
+                conn.execute(f'''CREATE TRIGGER IF NOT EXISTS document_revision_{event}
+                    AFTER {event} ON app_state WHEN {condition} BEGIN
+                    UPDATE document_revision SET token=randomblob(16) WHERE id=1;
+                    END''')
             conn.execute(
                 """CREATE TABLE IF NOT EXISTS account_refresh_leases (
                     lease_key TEXT PRIMARY KEY,
@@ -405,7 +511,7 @@ def _doc_store_stamp() -> tuple:
     for path in (SQLITE_PATH, SQLITE_PATH.with_name(SQLITE_PATH.name + "-wal")):
         try:
             st = path.stat()
-            stamp.append((st.st_mtime_ns, st.st_size))
+            stamp.append((st.st_ino, st.st_mtime_ns, st.st_size))
         except OSError:
             stamp.append((0, 0))
     return tuple(stamp)
@@ -476,9 +582,10 @@ def get_storage_status(*, timeout_ms: int = 750) -> dict:
         if not table:
             base["error"] = "app_state_table_missing"
             return base
-        row = conn.execute(
-            "SELECT length(payload) FROM app_state WHERE key='document' LIMIT 1"
-        ).fetchone()
+        # octet_length uses the record header, avoiding a full scan of the
+        # multi-MB UTF-8 inventory for every monitor refresh (SQLite 3.43+).
+        size = 'octet_length(payload)' if sqlite3.sqlite_version_info >= (3, 43) else 'length(CAST(payload AS BLOB))'
+        row = conn.execute(f"SELECT {size} FROM app_state WHERE key='document' LIMIT 1").fetchone()
         base["responsive"] = True
         base["readable"] = row is not None
         base["document_bytes"] = int(row[0] or 0) if row else 0
@@ -681,8 +788,19 @@ def _migrate_usage_out_of_data(data: dict) -> dict:
 def _load_data() -> dict:
     global _DOC_CACHE, _DOC_CACHE_STAMP
     with _DATA_LOCK:
+        _ensure_sqlite()
         stamp = _doc_store_stamp()
-        if _DOC_CACHE is not None and _DOC_CACHE_STAMP == stamp:
+        if _DOC_CACHE is not None and _DOC_CACHE_STAMP and _DOC_CACHE_STAMP[0] == stamp:
+            return _DOC_CACHE
+        # A task progress write changes the WAL but not the inventory. Sample
+        # before reading the document so a racing commit forces a later miss.
+        conn = _sqlite_connection()
+        try:
+            revision = conn.execute('SELECT token FROM document_revision WHERE id=1').fetchone()
+        finally:
+            conn.close()
+        if revision and _DOC_CACHE is not None and _DOC_CACHE_STAMP and _DOC_CACHE_STAMP[1] == revision:
+            _DOC_CACHE_STAMP = (stamp, revision)
             return _DOC_CACHE
         data = _load_sqlite_document()
         # one-time / residual: split usage out of main config
@@ -691,7 +809,7 @@ def _load_data() -> dict:
         if isinstance(data, dict):
             data = _hydrate_secrets_in_memory(data)
         _DOC_CACHE = data
-        _DOC_CACHE_STAMP = stamp
+        _DOC_CACHE_STAMP = (stamp, revision)
         return data
 
 
@@ -771,6 +889,7 @@ def vendor_headers(vendor: Optional[dict]) -> dict:
     return _normalize_headers((vendor or {}).get("headers"))
 
 
+@_serialized_edit
 def archive_key(vendor_id: str, key_id: str, archived: bool = True) -> Optional[dict]:
     """Archive (or restore) one key. Returns updated key, or None if not found."""
     data = _load_data()
@@ -785,6 +904,7 @@ def archive_key(vendor_id: str, key_id: str, archived: bool = True) -> Optional[
     return None
 
 
+@_serialized_edit
 def archive_vendor(vendor_id: str, archived: bool = True, *, archive_keys: bool = True) -> Optional[dict]:
     """Archive (or restore) a vendor.
 
@@ -858,12 +978,15 @@ def _normalize_tags(raw) -> list[str]:
     return out[:20]
 
 
+@_serialized_edit
 def add_vendor(name: str, provider: str, api_url: str, endpoint_type: str = "openai",
                thinking_disabled: bool = False, proxy_target: str = "", tags=None,
                checkin_url: str = "", vtype: str = "", *, headers=None,
                browser_checkin_enabled: Optional[bool] = None,
                force_new: bool = False) -> dict:
     """Create vendor. Same normalized API URL auto-merges into existing (unless force_new)."""
+    from core.quality_regression import rotate_route
+
     url = normalize_api_url(api_url)
     vtype = _normalize_vendor_type(vtype)
     if not force_new and url:
@@ -925,6 +1048,7 @@ def add_vendor(name: str, provider: str, api_url: str, endpoint_type: str = "ope
         "availability_checked_at": "",
         "keys": [],
     }
+    rotate_route(vendor)
     data["vendors"].append(vendor)
     _save_data(data)
     return vendor
@@ -956,6 +1080,7 @@ def _normalize_vendor_status(raw) -> str:
     return "normal"
 
 
+@_serialized_edit
 def record_checkin(vendor_id: str, date: str, entry: dict, keep_days: int = 60) -> Optional[dict]:
     """Persist one day's check-in result on a vendor.
 
@@ -988,6 +1113,7 @@ def record_checkin(vendor_id: str, date: str, entry: dict, keep_days: int = 60) 
     return None
 
 
+@_serialized_edit
 def record_key_checkin(vendor_id: str, key_id: str, date: str, entry: dict, keep_days: int = 60) -> Optional[dict]:
     """Persist check-in history for one account key without overwriting siblings."""
     data = _load_data()
@@ -1017,9 +1143,17 @@ def record_key_checkin(vendor_id: str, key_id: str, date: str, entry: dict, keep
 
 
 def update_vendor(vendor_id: str, **kwargs) -> Optional[dict]:
+    with _DATA_LOCK:
+        return _update_vendor_locked(vendor_id, **kwargs)
+
+
+def _update_vendor_locked(vendor_id: str, **kwargs) -> Optional[dict]:
+    from core.quality_regression import route_snapshot, vendor_route_changed
+
     data = _load_data()
     for v in data["vendors"]:
         if v["id"] == vendor_id:
+            previous_route = route_snapshot(v, {})
             for key in ("name", "provider", "api_url", "endpoint_type", "thinking_disabled", "proxy_target", "checkin_url", "checkin_enabled", "browser_checkin_enabled", "browser_checkin_script", "vtype", "archived", "checkin_last", "checkin_log", "access_token_user_id"):
                 if key in kwargs:
                     if key == "vtype":
@@ -1041,11 +1175,37 @@ def update_vendor(vendor_id: str, **kwargs) -> Optional[dict]:
                 v["tags"] = _normalize_tags(kwargs["tags"])
             if "headers" in kwargs:
                 v["headers"] = _normalize_headers(kwargs["headers"])
-            _save_data(data)
+            if route_snapshot(v, {}) != previous_route:
+                vendor_route_changed(v)
+            _save_data_core(data)
             return v
     return None
 
 
+def update_vendor_availability_bulk(probed: dict, results: dict) -> int:
+    """Merge a sweep once, ignoring deleted, retargeted or newer entries."""
+    if not results:
+        return 0
+    with _DATA_LOCK:
+        doc = _load_data()
+        vendors = list(doc.get('vendors', []))
+        changed = 0
+        for i, vendor in enumerate(vendors):
+            vid = str(vendor.get('id'))
+            source, result = probed.get(vid), results.get(vid)
+            if not source or not isinstance(result, dict) or not result.get('checked_at'):
+                continue
+            if any(vendor.get(k) != source.get(k) for k in (
+                    'api_url', 'checkin_url', 'proxy_target', 'headers', 'availability_checked_at', 'archived')):
+                continue
+            vendors[i] = dict(vendor, availability=result, availability_checked_at=result['checked_at'])
+            changed += 1
+        if changed:
+            _save_data_core(dict(doc, vendors=vendors))
+        return changed
+
+
+@_serialized_edit
 def delete_vendor(vendor_id: str) -> Optional[dict]:
     data = _load_data()
     removed = None
@@ -1069,6 +1229,181 @@ def get_key(vendor_id: str, key_id: str) -> Optional[dict]:
     for k in get_keys(vendor_id):
         if k["id"] == key_id:
             return k
+    return None
+
+
+def list_checkin_accounts(vendor_id: str) -> Optional[list[dict]]:
+    vendor = get_vendor(str(vendor_id))
+    if not vendor or vendor.get("archived"):
+        return None
+    return vendor.get("checkin_accounts") or []
+
+
+def get_checkin_account(vendor_id: str, account_id: str) -> Optional[dict]:
+    for account in list_checkin_accounts(vendor_id) or []:
+        if str(account.get("id")) == str(account_id):
+            return account
+    return None
+
+
+def save_checkin_account(vendor_id: str, account_id: str = "", *, username: str,
+                         password: str = "", name: str = "", login=None) -> Optional[dict]:
+    """Create/update a login identity. Caller must require an unlocked vault."""
+    if not secrets_encryption_enabled() or not secrets_unlocked():
+        raise RuntimeError("secrets vault must be enabled and unlocked")
+    from datetime import datetime, timezone
+    username = str(username or "").strip()[:320]
+    if not username:
+        raise ValueError("username required")
+    with _DATA_LOCK:
+        doc = _load_data()
+        for vendor in doc.get("vendors") or []:
+            if str(vendor.get("id")) != str(vendor_id) or vendor.get("archived"):
+                continue
+            rows = vendor.setdefault("checkin_accounts", [])
+            current = next((row for row in rows if str(row.get("id")) == str(account_id)), None) if account_id else None
+            if account_id and current is None:
+                raise ValueError("account_not_found")
+            previous_username = str(current.get("username") or "") if current else ""
+            if not current and login is None:
+                raise ValueError("login_configuration_required")
+            if login is not None:
+                from core.checkin_accounts import validate_login_config
+                login = validate_login_config(login, vendor)
+            if not current and not password:
+                raise ValueError("password required")
+            if any(row is not current and str(row.get("username", "")).casefold() == username.casefold()
+                   for row in rows):
+                raise ValueError("username already exists")
+            if current:
+                current["username"] = username
+                current["name"] = str(name or username).strip()[:120]
+                if password:
+                    current["password"] = password
+                # A changed website username is a different login identity.
+                # Never carry today's result from the old identity into it.
+                if previous_username and previous_username != username:
+                    current["checkin_log"] = {}
+                    current.pop("checkin_last", None)
+            else:
+                import uuid
+                current = {"id": uuid.uuid4().hex, "name": str(name or username).strip()[:120],
+                           "username": username, "password": password, "checkin_log": {},
+                           "enabled": True, "created_at": datetime.now(timezone.utc).isoformat()}
+                rows.append(current)
+            if login is not None:
+                current["login"] = dict(login)
+            _save_data(doc)
+            return current
+    return None
+
+
+def delete_checkin_account(vendor_id: str, account_id: str) -> bool:
+    if secrets_encryption_enabled() and not secrets_unlocked():
+        raise RuntimeError("secrets vault must be enabled and unlocked")
+    with _DATA_LOCK:
+        doc = _load_data()
+        for vendor in doc.get("vendors") or []:
+            if str(vendor.get("id")) != str(vendor_id):
+                continue
+            rows = vendor.get("checkin_accounts") or []
+            kept = [row for row in rows if str(row.get("id")) != str(account_id)]
+            if len(kept) == len(rows):
+                return False
+            vendor["checkin_accounts"] = kept
+            _save_data(doc)
+            _invalidate_doc_cache()
+            return True
+    return False
+
+
+def _merge_import_checkin_accounts(vendor: dict, incoming: list[dict]) -> tuple[int, int]:
+    """Merge explicit supplier login identities without touching API-key history."""
+    if not isinstance(incoming, list) or not incoming:
+        return 0, 0
+    import copy
+    import uuid
+    from core.checkin_accounts import validate_login_config
+
+    target_rows = vendor.setdefault("checkin_accounts", [])
+    added = updated = 0
+    for source in incoming:
+        if not isinstance(source, dict):
+            continue
+        username = str(source.get("username") or "").strip()[:320]
+        if not username:
+            continue
+        target = next((row for row in target_rows
+                       if str(row.get("username") or "").casefold() == username.casefold()), None)
+        password = str(source.get("password") or "")
+        login = source.get("login")
+        if target is None:
+            if not password:
+                raise ValueError("checkin account password required for import")
+            login = validate_login_config(login or {}, vendor)
+            account_id = str(source.get("id") or uuid.uuid4().hex)
+            while any(str(row.get("id")) == account_id for row in target_rows):
+                account_id = uuid.uuid4().hex
+            target_rows.append({
+                "id": account_id,
+                "name": str(source.get("name") or username).strip()[:120],
+                "username": username,
+                "password": password,
+                "checkin_log": copy.deepcopy(source.get("checkin_log") or {})
+                    if isinstance(source.get("checkin_log"), dict) else {},
+                "enabled": source.get("enabled") is not False,
+                "created_at": str(source.get("created_at") or ""),
+                "login": login,
+                **({"checkin_last": str(source["checkin_last"])} if source.get("checkin_last") else {}),
+            })
+            added += 1
+            continue
+        if source.get("name"):
+            target["name"] = str(source["name"]).strip()[:120]
+        if login is not None:
+            target["login"] = validate_login_config(login, vendor)
+        if password:
+            target["password"] = password
+        if isinstance(source.get("checkin_log"), dict):
+            old_log = target.get("checkin_log") if isinstance(target.get("checkin_log"), dict) else {}
+            target["checkin_log"] = {**old_log, **copy.deepcopy(source["checkin_log"])}
+        if source.get("checkin_last"):
+            target["checkin_last"] = str(source["checkin_last"])
+        updated += 1
+    return added, updated
+
+
+def record_checkin_account(vendor_id: str, account_id: str, date: str, entry: dict,
+                           keep_days: int = 60) -> Optional[dict]:
+    """Persist a result for one supplier login identity, never a vendor/key row."""
+    if secrets_encryption_enabled() and not secrets_unlocked():
+        raise RuntimeError("secrets vault must be enabled and unlocked")
+    with _DATA_LOCK:
+        doc = _load_data()
+        for vendor in doc.get("vendors") or []:
+            if str(vendor.get("id")) != str(vendor_id):
+                continue
+            for account in vendor.get("checkin_accounts") or []:
+                if str(account.get("id")) != str(account_id):
+                    continue
+                log = account.get("checkin_log") if isinstance(account.get("checkin_log"), dict) else {}
+                log[str(date)] = {
+                    "status": str(entry.get("status") or ""),
+                    "reward": entry.get("reward"),
+                    "error": str(entry.get("error") or "")[:300],
+                    "ts": entry.get("ts") or "",
+                    "method": entry.get("method") if entry.get("method") in
+                        ("api", "browser", "browser_script", "browser_account") else "unknown",
+                }
+                if len(log) > keep_days:
+                    for old in sorted(log)[:-keep_days]:
+                        log.pop(old, None)
+                account["checkin_log"] = log
+                if entry.get("status") in ("success", "done"):
+                    account["checkin_last"] = str(date)
+                _save_data(doc)
+                _invalidate_doc_cache()
+                return account
     return None
 
 
@@ -1164,11 +1499,14 @@ def find_vendor_for_import(provider: str, api_url: str = "", name: str = "") -> 
     return None
 
 
+@_serialized_edit
 def add_key(vendor_id: str, name: str, api_key: str, *, allow_duplicate: bool = False, notes: str = "") -> Optional[dict]:
     """Add a key. By default skips if the same api_key already exists on this vendor.
 
     Returns existing key (with `_existing`: True) when deduped, or new entry, or None.
     """
+    from core.quality_regression import rotate_route
+
     data = _load_data()
     for v in data["vendors"]:
         if v["id"] != vendor_id:
@@ -1186,6 +1524,7 @@ def add_key(vendor_id: str, name: str, api_key: str, *, allow_duplicate: bool = 
             "enabled": True,
             "notes": str(notes or "")[:500],
         }
+        rotate_route(entry)
         v.setdefault("keys", []).append(entry)
         _save_data(data)
         return entry
@@ -1199,6 +1538,7 @@ def batch_import_entries(entries: list) -> dict:
     Each created item may include pending_health=True for newly added keys.
     """
     from core.endpoints import EXTENSION_BUCKETS, pinned_openai_endpoint
+    from core.quality_regression import rotate_route, route_snapshot, vendor_route_changed
 
     def contract(v):
         return EXTENSION_BUCKETS.get(v.get('endpoint_type')) or pinned_openai_endpoint(v)
@@ -1301,11 +1641,13 @@ def batch_import_entries(entries: list) -> dict:
                     "archived": False,
                     "keys": [],
                 }
+                rotate_route(vendor)
                 vendors.append(vendor)
                 if uk:
                     url_index[url_slot] = vendor
             else:
                 # light in-place updates (no extra disk write)
+                previous_route = route_snapshot(vendor, {})
                 if vendor_name and vendor_name != vendor.get("name"):
                     low = vendor_name.lower()
                     if low not in used_names or low == (vendor.get("name") or "").lower():
@@ -1316,6 +1658,8 @@ def batch_import_entries(entries: list) -> dict:
                     vendor["provider"] = provider
                 if endpoint_type and endpoint_type != vendor.get("endpoint_type"):
                     vendor["endpoint_type"] = endpoint_type
+                if route_snapshot(vendor, {}) != previous_route:
+                    vendor_route_changed(vendor)
 
             key_entry = {
                 "id": _next_id(vendor.get("keys") or []),
@@ -1324,6 +1668,7 @@ def batch_import_entries(entries: list) -> dict:
                 "enabled": True,
                 "notes": "",
             }
+            rotate_route(key_entry)
             vendor.setdefault("keys", []).append(key_entry)
             if secret:
                 secret_index[secret] = (vendor, key_entry)
@@ -1485,6 +1830,11 @@ def update_model_endpoint_capabilities(
     checks=None,
 ) -> Optional[dict]:
     """Patch one model's endpoint capability state and persist it."""
+    with _DATA_LOCK:
+        return _update_model_endpoint_capabilities_locked(vendor_id, key_id, model, mode, selected, detected, checks)
+
+
+def _update_model_endpoint_capabilities_locked(vendor_id, key_id, model, mode, selected, detected, checks):
     data = _load_data()
     for vendor in data.get("vendors") or []:
         if str(vendor.get("id")) != str(vendor_id):
@@ -1495,7 +1845,7 @@ def update_model_endpoint_capabilities(
             mid = str(model or "").strip()
             if not mid:
                 return key
-            caps = key.setdefault("endpoint_capabilities", {})
+            caps = key.get("endpoint_capabilities") or {}
             previous = caps.get(mid) if isinstance(caps.get(mid), dict) else {}
             state = dict(previous)
             if mode is not None:
@@ -1511,12 +1861,13 @@ def update_model_endpoint_capabilities(
             state.setdefault("detected", [])
             state.setdefault("checks", {})
             state["checked_at"] = state.get("checked_at") or ""
-            caps[mid] = state
-            _save_data(data)
+            _apply_key_fields(key, {"endpoint_capabilities": {mid: state}}, vendor)
+            _save_data_core(data)
             return key
     return None
 
 
+@_serialized_edit
 def set_model_enabled(vendor_id: str, key_id: str, model: str, enabled: bool) -> Optional[dict]:
     data = _load_data()
     for v in data["vendors"]:
@@ -1553,7 +1904,11 @@ def set_model_enabled(vendor_id: str, key_id: str, model: str, enabled: bool) ->
     return None
 
 
-def _apply_key_fields(k: dict, kwargs: dict) -> None:
+def _apply_key_fields(k: dict, kwargs: dict, vendor: dict) -> None:
+    from core.quality_regression import invalidate, rotate_route
+
+    previous_secret = k.get("api_key")
+    previous = dict(k) if {"endpoint_capabilities", "model_health"}.intersection(kwargs) else None
     replace_model_maps = bool(kwargs.get("_replace_model_state"))
     for key in _KEY_FIELDS:
         if key not in kwargs:
@@ -1608,8 +1963,50 @@ def _apply_key_fields(k: dict, kwargs: dict) -> None:
                 k[key] = merged
             continue
         k[key] = val
+    if k.get("api_key") != previous_secret:
+        rotate_route(k)
+        invalidate(k)
+    if previous is not None:
+        _update_quality_endpoint_revisions(vendor, k, previous)
 
 
+def _update_quality_endpoint_revisions(vendor, key, previous):
+    from core.endpoints import expand_endpoint_values
+    from core.model_quality import quality_endpoint
+    from core.quality_regression import endpoint_changed
+
+    old, new = (entry.get("endpoint_capabilities") or {} for entry in (previous, key))
+    old_health, new_health = (entry.get("model_health") or {} for entry in (previous, key))
+    last_endpoints = dict(key.get("_quality_verified_endpoints") or {})
+    for mid in old.keys() | new.keys():
+        if old.get(mid) == new.get(mid) and old_health.get(mid) == new_health.get(mid):
+            continue
+        before, after = old.get(mid) or {}, new.get(mid) or {}
+        def manual_signature(state):
+            if str(state.get("mode") or "").lower() == "manual":
+                return frozenset(expand_endpoint_values(state.get("selected")))
+        if manual_signature(before) != manual_signature(after):
+            endpoint_changed(key, mid)
+            last_endpoints.pop(mid, None)
+            continue
+        current = dict(key, enabled=True, disabled_models=[])
+        endpoint = quality_endpoint(vendor, current, mid)
+        if not endpoint:
+            # Availability alone doesn't invalidate the last verified protocol.
+            continue
+        last = last_endpoints.get(mid)
+        if last is None:
+            prior = dict(previous, enabled=True, disabled_models=[])
+            last = quality_endpoint(vendor, prior, mid)
+            last = last or ((previous.get("quality_scores") or {}).get(mid) or {}).get("endpoint")
+        if last and last != endpoint:
+            endpoint_changed(key, mid)
+        last_endpoints[mid] = endpoint
+    if last_endpoints or "_quality_verified_endpoints" in key:
+        key["_quality_verified_endpoints"] = last_endpoints
+
+
+@_serialized_edit
 def promote_key(vendor_id: str, key_id: str, *, demote_others: bool = True) -> Optional[dict]:
     """Mark key as primary; optionally demote other primaries on same vendor to backup."""
     data = _load_data()
@@ -1634,6 +2031,7 @@ def promote_key(vendor_id: str, key_id: str, *, demote_others: bool = True) -> O
     return None
 
 
+@_serialized_edit
 def failover_primary(vendor_id: str, failed_key_id: str) -> Optional[dict]:
     """If failed key is primary, promote first enabled backup on same vendor.
 
@@ -1676,7 +2074,7 @@ def update_key(vendor_id: str, key_id: str, **kwargs) -> Optional[dict]:
             if v["id"] == vendor_id:
                 for k in v["keys"]:
                     if k["id"] == key_id:
-                        _apply_key_fields(k, kwargs)
+                        _apply_key_fields(k, kwargs, v)
                         _save_data_core(data)
                         return k
     return None
@@ -1689,7 +2087,7 @@ def update_key_data(vendor_id: str, key_id: str, **kwargs) -> Optional[dict]:
             if v["id"] == vendor_id:
                 for k in v["keys"]:
                     if k["id"] == key_id:
-                        _apply_key_fields(k, kwargs)
+                        _apply_key_fields(k, kwargs, v)
                         _save_data_core(data)
                         return k
     return None
@@ -1712,15 +2110,32 @@ def update_keys_data_bulk(items: list[dict]) -> int:
                 updates = pending.get((vendor_id, str(key.get("id") or "")))
                 if updates is None:
                     continue
-                _apply_key_fields(key, updates)
+                _apply_key_fields(key, updates, vendor)
                 changed += 1
         if changed:
             _save_data_core(data)
     return changed
 
 
-def update_model_quality_score(vendor_id: str, key_id: str, model_id: str, record: dict) -> Optional[dict]:
-    """Merge one quality result into the latest key snapshot atomically."""
+def _merge_quality_report(record, previous, snapshot):
+    from core.quality_regression import advance, route_marker
+
+    history = previous.get("history")
+    history = [item for item in history[-4:] if isinstance(item, dict)] if isinstance(history, list) else []
+    if previous.get("checked_at"):
+        history.append({k: previous.get(k) for k in (
+            "score", "status", "profile", "repeats", "suite_id", "benchmark_version", "checked_at",
+            "correct", "total", "reliability", "p50_latency_ms", "p95_latency_ms", "endpoint",
+            "estimated_cost_usd", "dimensions", "job_id")})
+    state, regression = advance(record, previous, route_marker(snapshot, create=True))
+    return dict(record, history=history, _regression_state=state, regression=regression)
+
+
+def update_model_quality_score(vendor_id: str, key_id: str, model_id: str, record: dict, snapshot) -> Optional[dict]:
+    """Merge one report with the latest baseline and history under the same lock."""
+    from core.model_quality import quality_comparison_endpoint, quality_request_settings
+    from core.quality_regression import evaluation_snapshot, report_is_older
+
     with _DATA_LOCK:
         data = _load_data()
         for vendor in data.get("vendors") or []:
@@ -1729,14 +2144,28 @@ def update_model_quality_score(vendor_id: str, key_id: str, model_id: str, recor
             for key in vendor.get("keys") or []:
                 if str(key.get("id")) != str(key_id):
                     continue
+                if (vendor.get("archived") or key.get("archived") or key.get("enabled") is False
+                        or evaluation_snapshot(vendor, key, model_id) != snapshot or model_id not in list_model_ids(key)):
+                    return None
+                endpoint = quality_comparison_endpoint(vendor, key, model_id, record.get("endpoint"))
+                if endpoint != record.get("endpoint") or quality_request_settings(endpoint) != record.get("settings"):
+                    return None
                 scores = dict(key.get("quality_scores") or {})
-                scores[str(model_id)] = dict(record or {})
+                previous = scores.get(str(model_id))
+                previous = previous if isinstance(previous, dict) else {}
+                if report_is_older(record, previous):
+                    return None
+                merged = _merge_quality_report(record, previous, snapshot)
+                scores[str(model_id)] = merged
                 key["quality_scores"] = scores
+                key["_quality_verified_endpoints"] = dict(key.get("_quality_verified_endpoints") or {})
+                key["_quality_verified_endpoints"][model_id] = endpoint
                 _save_data_core(data)
-                return key
+                return merged
     return None
 
 
+@_serialized_edit
 def delete_key(vendor_id: str, key_id: str) -> Optional[dict]:
     data = _load_data()
     for v in data["vendors"]:
@@ -1765,6 +2194,7 @@ def get_data_recovery_notice() -> Optional[dict]:
     return dict(rec)
 
 
+@_serialized_edit
 def ack_data_recovery() -> dict:
     """Mark recovery notice as acknowledged."""
     data = _load_data()
@@ -1907,6 +2337,7 @@ def unlock_secrets(password: str) -> dict:
             _save_data_core_plain(data)
         with _VAULT_LOCK:
             _MASTER_KEY = key
+        _invalidate_doc_cache()
     return secrets_status()
 
 
@@ -1914,6 +2345,9 @@ def lock_secrets() -> dict:
     global _MASTER_KEY
     with _VAULT_LOCK:
         _MASTER_KEY = None
+    # Do not leave decrypted login passwords in the process-local document
+    # cache after the vault is locked.
+    _invalidate_doc_cache()
     return secrets_status()
 
 
@@ -1953,6 +2387,18 @@ def _walk_encrypt_secrets(data: dict, master: bytes) -> dict:
                 nk["api_key"] = encrypt_if_needed(ak, master, True)
             keys.append(nk)
         nv["keys"] = keys
+        accounts = []
+        for account in nv.get("checkin_accounts") or []:
+            if not isinstance(account, dict):
+                accounts.append(account)
+                continue
+            na = dict(account)
+            password = str(na.get("password") or "")
+            if password and not is_encrypted_secret(password):
+                na["password"] = encrypt_if_needed(password, master, True)
+            accounts.append(na)
+        if "checkin_accounts" in nv:
+            nv["checkin_accounts"] = accounts
         vendors.append(nv)
     out["vendors"] = vendors
     # settings access_token
@@ -2005,6 +2451,26 @@ def _walk_decrypt_secrets(data: dict, master: Optional[bytes]) -> dict:
                         nk["_secrets_locked"] = True
             keys.append(nk)
         nv["keys"] = keys
+        accounts = []
+        for account in nv.get("checkin_accounts") or []:
+            if not isinstance(account, dict):
+                accounts.append(account)
+                continue
+            na = dict(account)
+            password = str(na.get("password") or "")
+            if is_encrypted_secret(password):
+                if not master:
+                    na["password"] = ""
+                    na["_secrets_locked"] = True
+                else:
+                    try:
+                        na["password"] = decrypt_if_needed(password, master)
+                    except Exception:
+                        na["password"] = ""
+                        na["_secrets_locked"] = True
+            accounts.append(na)
+        if "checkin_accounts" in nv:
+            nv["checkin_accounts"] = accounts
         vendors.append(nv)
     out["vendors"] = vendors
     settings = dict(out.get("settings") or {})
@@ -2045,11 +2511,20 @@ def _prepare_data_for_disk(data: dict) -> dict:
     """Before write: encrypt secrets if vault enabled and unlocked."""
     settings = (data.get("settings") or {}) if isinstance(data, dict) else {}
     if not bool(settings.get("encrypt_keys_at_rest")):
+        if any(v.get('checkin_accounts') for v in data.get('vendors', []) if isinstance(v, dict)):
+            raise RuntimeError('check-in login accounts require secrets encryption')
         return data
     master = _master_key()
     if not master:
         # refuse to write plaintext while encryption is required
         raise RuntimeError("secrets vault locked — unlock before saving")
+    accounts = [a for v in data.get('vendors') or [] if isinstance(v, dict)
+                for a in v.get('checkin_accounts') or [] if isinstance(a, dict)]
+    if accounts:
+        from core.crypto_secrets import verify_master_key
+        if (any(a.get('_secrets_locked') for a in accounts)
+                or not verify_master_key(master, (settings.get('secrets_kdf') or {}).get('verifier', ''))):
+            raise RuntimeError('login account vault mismatch — refusing credential loss')
     return _walk_encrypt_secrets(data, master)
 
 
@@ -2068,6 +2543,12 @@ def _hydrate_secrets_in_memory(data: dict) -> dict:
         for v in data.get("vendors") or []:
             for k in (v or {}).get("keys") or []:
                 if is_encrypted_secret(str((k or {}).get("api_key") or "")):
+                    has_enc = True
+                    break
+            if has_enc:
+                break
+            for account in (v or {}).get("checkin_accounts") or []:
+                if is_encrypted_secret(str((account or {}).get("password") or "")):
                     has_enc = True
                     break
             if has_enc:
@@ -2093,6 +2574,11 @@ def enable_secrets_encryption(password: str) -> dict:
             data = dict(_DEFAULT_DATA)
         # if already encrypted on disk, unlock first conceptually by reading via hydrate
         settings = data.setdefault("settings", {})
+        if settings.get("encrypt_keys_at_rest"):
+            # This endpoint enables encryption; it is not a password rotation
+            # endpoint. Never decrypt existing ciphertext with a newly derived
+            # key (which would silently erase credentials on authentication failure).
+            return unlock_secrets(password)
         salt = generate_salt()
         iterations = 200_000
         key = derive_master_key(password, salt, iterations)
@@ -2123,6 +2609,8 @@ def disable_secrets_encryption(password: str) -> dict:
         raise ValueError("password required")
     with _DATA_LOCK:
         data = _load_sqlite_document()
+        if any(v.get('checkin_accounts') for v in data.get('vendors', [])):
+            raise ValueError('remove check-in login accounts before disabling encryption')
         settings = data.get("settings") or {}
         kdf = settings.get("secrets_kdf") if isinstance(settings.get("secrets_kdf"), dict) else {}
         if not kdf.get("salt"):
@@ -2412,20 +2900,37 @@ def classify_all_model_endpoints(*, persist: bool = True) -> dict:
     }
 
 
+def validate_settings(values):
+    import math
+    flags = {'health_check_enabled', 'health_auto_disable', 'onboarding_done', 'read_only',
+             'health_auto_failover', 'encrypt_keys_at_rest', 'notify_enabled'}
+    integers = {'check_interval_seconds', 'health_network_retries', 'health_fail_streak', 'health_ok_streak',
+                'health_fail_interval_seconds', 'health_ok_interval_seconds', 'health_archive_streak_days',
+                'budget_daily_tokens', 'budget_monthly_tokens', 'notify_min_interval_minutes'}
+    for key, value in values.items():
+        if key not in _SETTINGS_KEYS:
+            raise ValueError('Unknown setting')
+        if key in flags:
+            valid = type(value) is bool
+        elif key in integers:
+            valid = type(value) is int
+        elif key in ('budget_daily_cost', 'budget_monthly_cost'):
+            valid = type(value) in (int, float) and abs(value) < 1e308 and math.isfinite(value)
+        elif key == 'notify_events':
+            valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        elif key in ('pricing', 'secrets_kdf', 'gateway', 'last_push', 'data_recovery'):
+            valid = isinstance(value, dict)
+        else:
+            valid = isinstance(value, str)
+        if not valid:
+            raise ValueError('Invalid type for ' + key)
+
+
+@_serialized_edit
 def update_settings(**kwargs) -> dict:
+    validate_settings(kwargs)
     data = _load_data()
-    data.setdefault("settings", {})
-    for key in _SETTINGS_KEYS:
-        if key in kwargs:
-            data["settings"][key] = kwargs[key]
-    # also allow explicit extra keys used by features
-    for key, val in kwargs.items():
-        if key not in data["settings"] and key.startswith("_"):
-            continue
-        if key not in _SETTINGS_KEYS and key in kwargs:
-            # permit unknown settings for forward-compat (except private)
-            if not str(key).startswith("_"):
-                data["settings"][key] = val
+    data.setdefault('settings', {}).update(kwargs)
     _save_data(data)
     return data["settings"]
 
@@ -2438,6 +2943,7 @@ def get_backend_configs() -> dict:
     return _load_data().get("backends", {})
 
 
+@_serialized_edit
 def save_backend_config(backend_name: str, config: dict) -> None:
     data = _load_data()
     data.setdefault("backends", {})
@@ -2806,7 +3312,20 @@ def export_backup(*, password: str = "") -> dict:
     If password is non-empty, wrap with optional encryption (stdlib crypto).
     """
     from datetime import datetime, timezone
-    data = _load_data()
+    from core.quality_regression import strip_workspace_state
+    import copy
+    data = copy.deepcopy(_load_data())
+    strip_workspace_state(data)
+    # Preserve established API-key export behavior, but login passwords must
+    # always retain their at-rest ciphertext, even inside an outer envelope.
+    if secrets_encryption_enabled():
+        raw = _load_sqlite_document()
+        passwords = {(str(v.get('id')), str(a.get('id'))): a.get('password', '')
+                     for v in raw.get('vendors') or [] for a in v.get('checkin_accounts') or []}
+        for vendor in data.get('vendors') or []:
+            for account in vendor.get('checkin_accounts') or []:
+                account['password'] = passwords.get((str(vendor.get('id')), str(account.get('id'))), '')
+                account.pop('_secrets_locked', None)
     try:
         from core.accounts import export_accounts
         oauth_accounts = export_accounts()
@@ -2863,6 +3382,37 @@ def import_backup(payload: dict, *, mode: str = "merge", password: str = "") -> 
     if vendors_in is not None and not isinstance(vendors_in, list):
         raise ValueError("vendors must be a list")
 
+    # Preflight supplier-login imports before creating any vendors or keys.
+    # Field-level ciphertext is tied to its vault, not to the outer backup
+    # password. Reject foreign vaults instead of accepting unreadable passwords.
+    import copy
+    from core.crypto_secrets import decrypt_if_needed, is_encrypted_secret
+    from core.quality_regression import rotate_route, strip_workspace_state
+    body = copy.deepcopy(body)
+    strip_workspace_state(body)
+    vendors_in = body.get("vendors")
+    login_rows = [a for v in vendors_in or [] if isinstance(v, dict)
+                  for a in v.get("checkin_accounts") or [] if isinstance(a, dict)]
+    if login_rows:
+        if not secrets_encryption_enabled() or not secrets_unlocked():
+            raise ValueError("checkin account import requires unlocked secrets vault")
+        local_settings = get_settings()
+        source_settings = body.get('settings') or {}
+        if (any(is_encrypted_secret(str(a.get('password') or '')) for a in login_rows)
+                and source_settings.get('secrets_kdf') != local_settings.get('secrets_kdf')):
+            raise ValueError("checkin account import requires matching secrets vault")
+        if (isinstance(body.get('settings'), dict)
+                and (body['settings'].get('encrypt_keys_at_rest') is False
+                     or body['settings'].get('secrets_kdf', local_settings.get('secrets_kdf'))
+                     != local_settings.get('secrets_kdf'))):
+            raise ValueError("checkin account import cannot replace secrets vault")
+        for account in login_rows:
+            account['password'] = decrypt_if_needed(str(account.get('password') or ''), _master_key())
+        for source_vendor in vendors_in or []:
+            if isinstance(source_vendor, dict) and source_vendor.get('checkin_accounts'):
+                trial = dict(source_vendor, checkin_accounts=[])
+                _merge_import_checkin_accounts(trial, source_vendor['checkin_accounts'])
+
     mode = (mode or "merge").lower()
     if mode not in ("merge", "replace"):
         mode = "merge"
@@ -2871,13 +3421,23 @@ def import_backup(payload: dict, *, mode: str = "merge", password: str = "") -> 
     added_v = added_k = skipped_k = 0
 
     if mode == "replace":
-        if vendors_in is not None:
-            data["vendors"] = vendors_in
-        if isinstance(body.get("settings"), dict):
-            data["settings"] = body["settings"]
-        if isinstance(body.get("backends"), dict):
-            data["backends"] = body["backends"]
-        _save_data(data)
+        with _DATA_LOCK:
+            data = _load_data()
+            if vendors_in is not None:
+                for vendor in vendors_in:
+                    if isinstance(vendor, dict):
+                        rotate_route(vendor)
+                data["vendors"] = vendors_in
+            if isinstance(body.get("settings"), dict):
+                data["settings"] = body["settings"]
+            if isinstance(body.get("backends"), dict):
+                data["backends"] = body["backends"]
+            for vendor in data.get("vendors") or []:
+                if isinstance(vendor, dict) and vendor.get("checkin_accounts"):
+                    incoming = list(vendor.get("checkin_accounts") or [])
+                    vendor["checkin_accounts"] = []
+                    _merge_import_checkin_accounts(vendor, incoming)
+            _save_data_core(data)
         if isinstance(body.get("accounts"), list):
             try:
                 from core.accounts import import_accounts
@@ -2941,6 +3501,12 @@ def import_backup(payload: dict, *, mode: str = "merge", password: str = "") -> 
                     update_key_data(vid, entry["id"], **fields)
             else:
                 skipped_k += 1
+
+        existing = get_vendor(vid) or existing
+        added_accounts, updated_accounts = _merge_import_checkin_accounts(
+            existing, vin.get("checkin_accounts") or [])
+        if added_accounts or updated_accounts:
+            _save_data(_load_data())
 
     if isinstance(body.get("settings"), dict):
         # shallow merge settings
@@ -3595,6 +4161,7 @@ def find_duplicate_vendor_url_groups() -> list[dict]:
     return groups
 
 
+@_serialized_edit
 def merge_duplicate_vendors_by_url(*, dry_run: bool = True) -> dict:
     """Merge vendors that share the same normalized API URL (with/without /v1).
 
@@ -3633,6 +4200,13 @@ def merge_duplicate_vendors_by_url(*, dry_run: bool = True) -> dict:
     data = _load_data()
     vendors = data.setdefault("vendors", [])
     by_id = {str(v.get("id")): v for v in vendors}
+    # API URL equivalence does not prove identical website login origins or
+    # identities. Refuse before mutating anything rather than lose accounts
+    # when a supplier is deleted, or guess how its credentials should merge.
+    for group in groups:
+        ids = [group['keep']['id']] + [item['id'] for item in group['merge']]
+        if any(by_id.get(str(vid), {}).get('checkin_accounts') for vid in ids):
+            raise ValueError('remove or migrate login accounts before merging suppliers')
     id_map: dict[str, str] = {}
     removed_ids: set[str] = set()
     merged_groups = 0
@@ -3744,6 +4318,7 @@ def merge_duplicate_vendors_by_url(*, dry_run: bool = True) -> dict:
     }
 
 
+@_serialized_edit
 def normalize_legacy_vendor_names(*, dry_run: bool = True) -> dict:
     """Rename legacy ``newapi-*`` vendors using smart-import URL naming.
 
@@ -3925,6 +4500,7 @@ def export_profile(name: str = "", *, password: str = "") -> dict:
     If password is set, wrap with encrypted envelope (same format as backup).
     """
     from datetime import datetime, timezone
+    from core.quality_regression import strip_workspace_state
     name = _sanitize_profile_name(name) if name else ""
     if name:
         path = PROFILES_DIR / f"{name}.json"
@@ -3959,6 +4535,14 @@ def export_profile(name: str = "", *, password: str = "") -> dict:
     elif isinstance(payload.get("data"), dict) and ("vendors" in payload["data"] or "settings" in payload["data"]):
         out["data"] = payload["data"]
 
+    strip_workspace_state(out['data'])
+    from core.crypto_secrets import is_encrypted_secret
+    for vendor in out.get('data', {}).get('vendors') or []:
+        for account in vendor.get('checkin_accounts') or []:
+            secret = str(account.get('password') or '')
+            if secret and not is_encrypted_secret(secret) and not (password or '').strip():
+                raise ValueError('profile password required for login accounts')
+
     pwd = (password or "").strip()
     if pwd:
         from core.crypto_backup import encrypt_payload
@@ -3982,6 +4566,8 @@ def import_profile_file(
     """
     from datetime import datetime, timezone
     from core.crypto_backup import is_encrypted_backup, maybe_decrypt
+    from core.quality_regression import strip_workspace_state
+    import copy
 
     if not isinstance(payload, dict):
         raise ValueError("invalid profile payload")
@@ -4022,6 +4608,8 @@ def import_profile_file(
             "backends": data_block.get("backends") or {},
         },
     }
+    stored["data"] = copy.deepcopy(stored["data"])
+    strip_workspace_state(stored["data"])
     path = PROFILES_DIR / f"{profile_name}.json"
     with open(path, "w", encoding="utf-8") as f:
         json.dump(stored, f, ensure_ascii=False, indent=2)

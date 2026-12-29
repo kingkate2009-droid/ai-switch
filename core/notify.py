@@ -39,12 +39,14 @@ EVENT_BUDGET_EXCEEDED = "budget_exceeded"
 EVENT_KEY_FAILING = "key_failing"
 EVENT_VENDOR_ALL_KEYS_FAILED = "vendor_all_keys_failed"
 EVENT_SYNC_FAILED = "sync_failed"
+EVENT_SCHEDULED_FINISHED = "scheduled_finished"
 
 EVENT_CATALOG = (
     EVENT_BUDGET_EXCEEDED,
     EVENT_KEY_FAILING,
     EVENT_VENDOR_ALL_KEYS_FAILED,
     EVENT_SYNC_FAILED,
+    EVENT_SCHEDULED_FINISHED,
 )
 
 EVENT_LABELS = {
@@ -52,6 +54,7 @@ EVENT_LABELS = {
     EVENT_KEY_FAILING: "Key keeps failing health checks",
     EVENT_VENDOR_ALL_KEYS_FAILED: "Vendor has no working key left",
     EVENT_SYNC_FAILED: "Backend sync failed",
+    EVENT_SCHEDULED_FINISHED: "Scheduled task finished",
 }
 
 CHANNEL_FEISHU = "feishu"

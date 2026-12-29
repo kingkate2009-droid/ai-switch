@@ -1,6 +1,7 @@
 """DeepSeek TUI / Codewhale OpenAI-compatible provider config sync."""
 
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -44,23 +45,17 @@ class DeepSeekTuiAdapter(CodingModelsSync, BackendAdapter):
 
     def _catalog_entries(self, vendor, key, pair_id):
         headers = data.vendor_headers(vendor)
-        specs = []
-        for model in self.models_for_sync(vendor, key):
-            if self.selected_model_endpoint(vendor, key, model) != 'openai_chat':
-                continue
-            base = model_base(vendor, 'openai_chat')
-            if base:
-                specs.append((model, str((key.get('model_aliases') or {}).get(model) or model), base))
-        result = {}
-        for base in sorted({item[2] for item in specs}):
-            route = f'{_PREFIX}{pair_id}-{catalog_id(base)}'
-            result[route] = {
-                'kind': 'openai-compatible', 'base_url': base,
-                'api_key': key['api_key'],
-                'models': [item[0] for item in specs if item[2] == base],
-                'http_headers': dict(headers),
-            }
-        return result
+        base = model_base(vendor, 'openai_chat')
+        models = [m for m in self.models_for_sync(vendor, key)
+                  if self.selected_model_endpoint(vendor, key, m) == 'openai_chat']
+        if not base or not models:
+            return {}
+        route = f'{_PREFIX}{pair_id}-{catalog_id(base)}'
+        return {route: {
+            'kind': 'openai-compatible', 'base_url': base,
+            'api_key': key['api_key'], 'models': models,
+            'http_headers': dict(headers),
+        }}
 
     def _merge_catalog(self, doc, desired, pair_id=None):
         providers = doc.get('providers')
@@ -73,20 +68,26 @@ class DeepSeekTuiAdapter(CodingModelsSync, BackendAdapter):
         prefix = f'{_PREFIX}{pair_id}-' if pair_id else _PREFIX
         updated = dict(providers)
         for name in list(updated):
-            if isinstance(name, str) and name.startswith(prefix) and name not in desired:
+            if (isinstance(name, str) and name.startswith(prefix) and name not in desired
+                    and re.fullmatch(r'ai-switch-[0-9a-f]{24}-[0-9a-f]{24}', name)):
                 del updated[name]
         for name, desired_cfg in desired.items():
             previous = providers.get(name)
             if not isinstance(previous, dict):
-                # Credentials are client-owned. Never create a routable provider
-                # until the user has configured its secret in Codewhale.
+                # Only update explicitly preconfigured tables.
                 continue
-            # This backend uses normal direct sync: write its eligible key. The
-            # custom headers come from the vendor record and never contain it.
-            if 'api_key_env' in previous:
-                desired_cfg.pop('api_key', None)
-                desired_cfg['api_key_env'] = previous['api_key_env']
-            updated[name] = desired_cfg
+            if any(field in previous for field in ('wire', 'wire_format', 'responses_profile',
+                                                     'auth', 'auth_mode', 'external_credentials')):
+                continue  # Never repurpose a route using a different transport/auth scheme.
+            fields = dict(desired_cfg)
+            # Codewhale 0.10.6 ProviderConfigToml has only one default model.
+            models = fields.pop('models')
+            fields['model'] = previous.get('model') if previous.get('model') in models else models[0]
+            if 'api_key_env' in previous or previous.get('api_key') == '__KEYRING__':
+                fields.pop('api_key')
+            merged = {**previous, **fields}
+            merged.pop('models', None)  # old AI Switch list ignored by the client
+            updated[name] = merged
         if dict(updated) == dict(providers):
             return False
         doc['providers'] = updated

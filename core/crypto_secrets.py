@@ -1,7 +1,7 @@
 """At-rest field encryption for API secrets (stdlib only).
 
 Wire format for a secret string:
-  ENC1.<b64(salt)>.<b64(nonce)>.<b64(ciphertext)>.<b64(mac)>
+  ENC1.<reserved: empty or legacy b64(salt)>.<b64(nonce)>.<b64(ciphertext)>.<b64(mac)>
 
 Master key: PBKDF2-HMAC-SHA256 from user password (or env), 32 bytes.
 Per-secret: random nonce + SHA256 counter XOR + HMAC-SHA256 (same primitive family as crypto_backup).
@@ -59,11 +59,10 @@ def encrypt_secret(plaintext: str, master_key: bytes) -> str:
     if not master_key or len(master_key) < 16:
         raise ValueError("master key required")
     nonce = os.urandom(_NONCE_LEN)
-    # use empty salt slot in wire for layout stability; key is master (already derived)
-    salt = b"\x00" * 8
+    # Keep the reserved delimiter for both old readers and existing records.
     ct = _xor(raw, _keystream(master_key, nonce, len(raw)))
     tag = hmac.new(master_key, nonce + ct, hashlib.sha256).digest()
-    return f"{PREFIX}{_b64e(salt)}.{_b64e(nonce)}.{_b64e(ct)}.{_b64e(tag)}"
+    return f"{PREFIX}.{_b64e(nonce)}.{_b64e(ct)}.{_b64e(tag)}"
 
 
 def decrypt_secret(value: str, master_key: bytes) -> str:

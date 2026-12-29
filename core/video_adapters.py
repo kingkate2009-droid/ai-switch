@@ -3,7 +3,10 @@ from urllib.parse import urlsplit, urlunsplit, quote
 
 
 def adapter_for(base):
-    return 'moark' if urlsplit(base).hostname in ('ai.gitee.com', 'api.moark.com') else 'openai'
+    host = urlsplit(base).hostname
+    if host == 'api.free.ai':
+        return 'free_ai'
+    return 'moark' if host in ('ai.gitee.com', 'api.moark.com') else 'openai'
 
 
 def moark_url(base, path):
@@ -12,12 +15,26 @@ def moark_url(base, path):
 
 
 def task_url(base, ident, adapter):
+    if adapter == 'free_ai':
+        return moark_url(base, '/v1/status/' + quote(ident, safe='') + '/')
     if adapter == 'moark':
         return moark_url(base, '/v1/task/' + quote(ident, safe=''))
     return base.rstrip('/') + '/' + quote(ident, safe='')
 
 
 def normalize(result, adapter, expected=None):
+    if adapter == 'free_ai':
+        ident = result.get('job_id') or result.get('id') or expected
+        if expected and ident != expected:
+            raise ValueError('Video task ID mismatch')
+        normalized = dict(result)
+        if ident:
+            normalized['id'] = ident
+        if result.get('video_url'):
+            normalized['status'] = 'completed'
+        elif ident and not result.get('status') and expected is None:
+            normalized['status'] = 'queued'
+        return normalized
     if adapter != 'moark':
         return result
     ident = result.get('task_id') or result.get('id') or expected

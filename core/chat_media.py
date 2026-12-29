@@ -21,6 +21,11 @@ def prepare_media(body, vendor, key, base, headers, model, endpoint, prompt):
     headers['Accept'] = 'application/json'
     payload = {'model': model, 'prompt': prompt}
     size = body.get('size') or ''
+    if endpoint == 'openai_videos' and video_adapters.adapter_for(base) == 'free_ai':
+        if size or body.get('seconds'):
+            raise ValueError('Free.ai video currently requires default size and duration')
+        return (_openai_versioned_path(base, 'video/generate') + '/', dict(headers), payload, endpoint,
+                {'vendor_id': str(vendor['id']), 'key_id': str(key['id']), 'adapter': 'free_ai'})
     if endpoint == 'openai_videos' and video_adapters.adapter_for(base) == 'moark':
         if size or body.get('seconds'):
             raise ValueError('Gitee AI / Moark video currently requires default size and duration')
@@ -29,6 +34,14 @@ def prepare_media(body, vendor, key, base, headers, model, endpoint, prompt):
     if endpoint == 'openai_images':
         if size not in ('', 'auto', '1024x1024', '1536x1024', '1024x1536', '1792x1024', '1024x1792'):
             raise ValueError('Invalid image size')
+        # Free.ai documents a native image contract, not /images/generations.
+        # Bind to its exact host; never try alternate billable creation URLs.
+        if urlparse(base).hostname == 'api.free.ai':
+            if size not in ('', 'auto'):
+                payload['aspect_ratio'] = {'1024x1024': '1:1', '1536x1024': '3:2',
+                    '1024x1536': '2:3', '1792x1024': '16:9', '1024x1792': '9:16'}[size]
+            return (_openai_versioned_path(base, 'image/generate') + '/', dict(headers), payload, endpoint,
+                    {'vendor_id': str(vendor['id']), 'key_id': str(key['id'])})
         payload['n'] = 1
         path = wire_path(base, 'images/generations')
     else:
@@ -79,7 +92,7 @@ def media_items(data, kind):
     for item in items[:4]:
         if not isinstance(item, dict):
             continue
-        url = item.get('url') or item.get('video_url')
+        url = item.get('url') or item.get('video_url' if kind == 'video' else 'image_url')
         encoded = item.get('b64_json')
         if kind == 'image' and isinstance(encoded, str):
             import base64
@@ -102,6 +115,7 @@ def stream_media(prepared):
     original_key = next((k for k in (original_vendor or {}).get('keys', [])
                          if str(k['id']) == identity['key_id']), None)
     yield sse('ready', endpoint=endpoint)
+    received_response = False
     try:
         with requests.Session() as session:
             session.verify = False
@@ -111,6 +125,7 @@ def stream_media(prepared):
                 headers = {k: v for k, v in headers.items() if k.lower() != 'content-type'}
                 args = {'files': {k: (None, str(v)) for k, v in payload.items()}}
             with session.post(url, headers=headers, stream=True, timeout=(10, 180), allow_redirects=False, **args) as response:
+                received_response = True
                 data = read_json(response)
             if kind == 'video':
                 data = video_adapters.normalize(data, adapter)
@@ -122,9 +137,10 @@ def stream_media(prepared):
                 task_url = video_adapters.task_url(url, job_id, adapter)
                 if not original_key:
                     raise ValueError('Video original key unavailable')
-                token = chat_video_refs.save(identity, task_url if adapter == 'moark' else task_url + '/content',
+                native = adapter in ('moark', 'free_ai')
+                token = chat_video_refs.save(identity, task_url if native else task_url + '/content',
                                              original_vendor, original_key, task_id=job_id, model=payload.get('model'),
-                                             adapter=adapter, task_url=task_url if adapter == 'moark' else None)
+                                             adapter=adapter, task_url=task_url if native else None)
                 yield sse('progress', status=str(data.get('status') or 'queued')[:40], job_id=job_id, task_ref=token)
                 while True:
                     status = data.get('status') or 'queued'
@@ -133,8 +149,12 @@ def stream_media(prepared):
                     if status in ('completed', 'succeeded', 'success'):
                         assets = media_items(data, kind)
                         if not assets:
+                            if native:
+                                raise ValueError('Video task missing output URL')
                             assets = [{'kind': 'video', 'url': '/api/chat/media/content/' + token}]
                         break
+                    if status not in ('queued', 'pending', 'in_progress', 'processing', 'running'):
+                        raise ValueError('Video task status unknown; query the original task before creating another video')
                     if time.monotonic() - started > 1200:
                         raise ValueError('Video task timed out')
                     progress = data.get('progress')
@@ -152,10 +172,13 @@ def stream_media(prepared):
                 raise ValueError('Upstream returned no media')
             yield sse('media', assets=assets)
             yield sse('done', duration_ms=int((time.monotonic() - started) * 1000))
-    except requests.Timeout:
-        yield sse('error', message='Media generation timed out')
-    except requests.RequestException:
-        yield sse('error', message='Media upstream connection failed')
+    except requests.RequestException as exc:
+        # A broken response body may already represent a paid image.
+        if kind == 'image' and (received_response or not isinstance(exc, (requests.Timeout, requests.ConnectionError))):
+            yield sse('error', message='Invalid media response')
+        else:
+            yield sse('error', message='Media generation timed out' if isinstance(exc, requests.Timeout)
+                      else 'Media upstream connection failed')
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         # Only our controlled messages, never upstream content/credentials.
         message = str(exc)
@@ -203,7 +226,11 @@ def video_task_status(token, *, cancel=False):
             raise ValueError('Invalid video task response')
         assets = []
         if status in ('completed', 'succeeded', 'success'):
-            assets = media_items(result, 'video') or [{'kind': 'video', 'url': '/api/chat/media/content/' + token}]
+            assets = media_items(result, 'video')
+            if not assets:
+                if adapter in ('moark', 'free_ai'):
+                    raise ValueError('Video task missing output URL')
+                assets = [{'kind': 'video', 'url': '/api/chat/media/content/' + token}]
         return {'status': status, 'job_id': info['task_id'], 'task_ref': token, 'assets': assets,
                 'cancel_supported':adapter == 'moark' and status in ('queued','in_progress')}
     except (requests.RequestException, ValueError, TypeError, KeyError):
@@ -229,7 +256,7 @@ def video_content(token):
         return {'error': 'Key unavailable'}, 404
     if info.get('binding') and info['binding'] != chat_video_refs.binding(vendor, key):
         return {'error': 'Original video connection changed'}, 409
-    if info.get('adapter') == 'moark':
+    if info.get('adapter') in ('moark', 'free_ai'):
         return {'error':'Query video task status for its current output link'}, 409
     headers = requests.structures.CaseInsensitiveDict(vendor_headers(vendor))
     for name in ('Authorization', 'x-api-key', 'x-goog-api-key', 'Content-Type'):

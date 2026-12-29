@@ -28,7 +28,7 @@ from core.data import (
 from core.endpoints import EXTENSION_BUCKETS, effective_model_endpoints, model_capability_record, request_capability_match, request_requirements
 from core.gateway_protocols import UnsupportedConversion, convert_request, decode_response, encode_response, response_events, usage_tokens
 from core.gateway_policy import member_options, rank_policy, reserve
-from core import gateway_state
+from core import gateway_state, model_guard
 from core import gateway_budget as budget
 
 PROTOCOLS = {"openai_chat": "chat/completions", "openai_responses": "responses", "anthropic_messages": "messages", "gemini_generate": "models"}
@@ -62,7 +62,7 @@ def _group_config_rows():
         {
             k: group.get(k)
             for k in ("id", "name", "client_model", "downstream_id", "protocol", "strategy", "members",
-                      "max_attempts", "timeout_seconds", "enabled", "compress_tool_results", "allow_fusion", "daily_budget")
+                      "max_attempts", "timeout_seconds", "enabled", "compress_tool_results", "allow_fusion", "daily_budget", "mask_contacts", "intent_usd")
             if k in group
         }
         for group in groups()
@@ -129,6 +129,7 @@ def group_status(group, data=None):
         for model in route.get("models") or []
     }
     missing = []
+    blocked = model_guard.blocked_scopes()
     for member in group.get("members") or []:
         if not isinstance(member, dict):
             missing.append({"vendor_id": "", "key_id": "", "model": "", "reason": "invalid_member"})
@@ -139,6 +140,8 @@ def group_status(group, data=None):
             reason = "upstream_reference_missing"
         elif vendor.get("archived") or vendor.get("enabled") is False or key.get("archived") or key.get("enabled") is False:
             reason = "upstream_disabled"
+        elif model_guard.scope(vendor_id, model) in blocked:
+            reason = 'model_quarantined'
         elif model not in get_enabled_models(key):
             reason = "model_unavailable"
         elif (vendor_id, key_id, model) not in routes:
@@ -384,7 +387,7 @@ def save_group(body, group_id=None):
         raise ValueError('compress_tool_results must be a boolean')
     if type(body.get('allow_fusion', False)) is not bool or (body.get('allow_fusion') and protocol != 'openai_chat'):
         raise ValueError('Fusion requires a Chat Completions group')
-    if (protocol not in PROTOCOLS and protocol not in MEDIA_PROTOCOLS) or strategy not in ("priority", "round_robin", "sticky", "low_latency", "low_cost", "quality", "weighted", "ai_advisor"):
+    if (protocol not in PROTOCOLS and protocol not in MEDIA_PROTOCOLS) or strategy not in ("priority", "round_robin", "sticky", "low_latency", "low_cost", "quality", "weighted", "ai_advisor", "intent"):
         raise ValueError("Invalid protocol or strategy")
     if protocol in MEDIA_PROTOCOLS and strategy != 'priority':
         raise ValueError('Media groups use priority order')
@@ -441,6 +444,15 @@ def save_group(body, group_id=None):
         if client_model != name:
             row["client_model"] = client_model
         previous = next((g for g in items if g['id'] == group_id), {})
+        privacy = body.get('mask_contacts', previous.get('mask_contacts', False))
+        if type(privacy) is not bool or (privacy and (protocol != 'openai_chat' or body.get('allow_fusion'))):
+            raise ValueError('Contact masking requires a Chat Completions group without Fusion')
+        if privacy:
+            row['mask_contacts'] = True
+        if strategy == 'intent':
+            if protocol != 'openai_chat' or body.get('allow_fusion'):
+                raise ValueError('Intent routing requires a Chat Completions group without Fusion')
+            row['intent_usd'] = budget.policy({'usd': body.get('intent_usd', previous.get('intent_usd'))})['usd']
         daily = budget.policy(body.get('daily_budget', previous.get('daily_budget', {})))
         if daily:
             row['daily_budget'] = daily
@@ -477,10 +489,11 @@ def candidates(downstream, model, protocol):
     from core.data import get_settings
     health = get_all_health_status() or {}
     monitoring = get_settings().get("health_check_enabled", True)
+    blocked = model_guard.blocked_scopes()
     out, seen = [], set()
     for m in members:
         ident = (m["vendor_id"], m["key_id"], m["model"])
-        if ident not in allowed or ident in seen:
+        if ident not in allowed or ident in seen or model_guard.scope(ident[0], ident[2]) in blocked:
             continue
         seen.add(ident)
         v, k = get_vendor(m["vendor_id"]), get_key(m["vendor_id"], m["key_id"])
@@ -691,6 +704,7 @@ def response_chunks(response):
 
 def catalog():
     from core.downstream import list_downstream_keys
+    blocked = model_guard.blocked_scopes()
     result = []
     sources = {}
     for d in list_downstream_keys():
@@ -705,7 +719,7 @@ def catalog():
                 if not v or not k or k.get("enabled") is False or v.get("archived") or k.get("archived"):
                     continue
                 ident = (str(r["vendor_id"]), str(r["key_id"]), model)
-                if ident in seen or model not in get_enabled_models(k):
+                if ident in seen or model_guard.scope(ident[0], model) in blocked or model not in get_enabled_models(k):
                     continue
                 seen.add(ident)
                 protocols = [p for p in effective_model_endpoints(v, k, model) if p in PROTOCOLS or MEDIA_PROTOCOLS.get(p) in d.get('endpoint_types', [])]
@@ -863,7 +877,37 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
     model = body["model"].strip()
     if "stream" in body and not isinstance(body["stream"], bool):
         return jsonify(error={"message": "stream must be a boolean", "type": "invalid_request_error"}), 400
+    requested = model
+    alias = None
+    if client_source == 'public_api':
+        from core.gateway_alias import match
+        alias = match(downstream, model, protocol)
+        if alias:
+            if any(g['downstream_id'] == str(downstream['id']) and exposed_model(g) == model for g in groups()):
+                alias = None
+            else:
+                model = alias['target']
     group, members = candidates(downstream, model, protocol)
+    if alias and (group or {}).get('id') != alias['group_id']:
+        group, members = None, []
+    mask = None
+    privacy = (group or {}).get('mask_contacts', False)
+    if privacy is not False:
+        try:
+            from core.gateway_privacy import Mask
+            if privacy is not True or protocol != 'openai_chat':
+                raise ValueError
+            mask = Mask()
+            body = mask.request(body)
+        except Exception:
+            return jsonify(error={'type': 'privacy_blocked', 'message': 'Contact masking requires plain text Chat messages'}), 400
+    plugin = None
+    if group and members and protocol == 'openai_chat':
+        try:
+            from core import gateway_plugins
+            body, plugin = gateway_plugins.apply(group, body)
+        except Exception:
+            return jsonify(error={'type': 'plugin_unavailable', 'message': 'Check local plugin binding'}), 503
     requirements = request_requirements(body)
     if members and (requirements["features"] or set(requirements["inputs"]) - {"text"}):
         eligible = []
@@ -892,6 +936,19 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
     members = prepared
     started = time.monotonic()
     decision = None
+    remaining_usd = None
+    if members and group and group['strategy'] == 'intent':
+        from decimal import Decimal
+        from core.gateway_policy import rank_intent
+        try:
+            cap = budget.policy({'usd': group.get('intent_usd')})['usd']
+            if protocol != 'openai_chat':
+                raise ValueError
+        except ValueError:
+            return jsonify(error={'type':'invalid_intent_policy'}), 400
+        remaining_usd = int(Decimal(str(cap)) * 1_000_000)
+        members, decision = rank_intent(members, body)
+        decision.update(cap_usd=cap, reserved_micro_usd=0)
     if members and group and group['strategy'] in ('low_latency', 'low_cost', 'quality', 'weighted'):
         from core.gateway_latency import rank_latency
         turn = gateway_state.next_turn((group['strategy'], group['id'], body.get('stream') is True))
@@ -909,7 +966,13 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
                  client_tool=client_tool if client_source == 'public_api' and client_tool in _TOOL_FAMILIES.values() else None,
                  group_id=(group or {}).get('id'), group_name=(group or {}).get('name'),
                  stream=body.get('stream') is True,
-                 requested_model=model, protocol=protocol, strategy=(group or {}).get("strategy", "priority"), attempts=[], status="running")
+                 requested_model=requested, protocol=protocol, strategy=(group or {}).get("strategy", "priority"), attempts=[], status="running")
+    if alias:
+        trace['alias_revision'] = alias['revision']
+    if mask:
+        trace['masked_contacts'] = len(mask.values)
+    if plugin:
+        trace['plugin'] = plugin
     if decision:
         trace['selection'] = decision
     if compression is not None:
@@ -986,6 +1049,7 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
                     return fail(404, 'No eligible route after decision', 'no_eligible_route')
                 max_attempts -= 1
     denied = None
+    intent_denied = None
     context_floor = None
     for member_index, member in enumerate(members):
         if context_floor is not None and (_context_limit(member) or 0) <= context_floor:
@@ -1001,9 +1065,24 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
         if release is None:
             trace['attempts'].append({k: member[k] for k in ('vendor_id', 'key_id', 'model')} | dict(status='member_busy'))
             continue
+        inspector = model_guard.Inspector.member(member, 'gateway')
         try:
-            price = budget.quote(member, _context_limit(member)) if any('usd' in cfg for cfg in limits.values()) else None
+            inspector.check()
+            need_price = remaining_usd is not None or any('usd' in cfg for cfg in limits.values())
+            price = budget.quote(member, _context_limit(member)) if need_price else None
+            if remaining_usd is not None and (price is None or price[0] > remaining_usd):
+                release()
+                intent_denied = 'intent_cost_unknown' if price is None else 'intent_cost_limit'
+                trace['attempts'].append({k: member[k] for k in ('vendor_id','key_id','model')} | dict(status=intent_denied))
+                continue
             settle = budget.admit(limits, attempts == 0 and not advisor_sent, price)
+            if remaining_usd is not None:
+                remaining_usd -= price[0]
+                decision['reserved_micro_usd'] += price[0]
+                intent_denied = None
+        except model_guard.Blocked as exc:
+            release()
+            return fail(403, exc.code, exc.code)
         except budget.Denied as exc:
             release()
             denied = exc
@@ -1113,6 +1192,8 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
                     _observe_attempt_usage(counts, obj, endpoint)
                 if not isinstance(obj, dict) or obj.get("error"):
                     raise ValueError("Invalid upstream response")
+                inspector.inspect(obj)
+                inspector.finish()
                 shape = "choices" if endpoint == "openai_chat" else "output" if endpoint == "openai_responses" else "candidates" if endpoint == "gemini_generate" else "content"
                 if not isinstance(obj.get(shape), list) or not obj[shape] or obj.get("status") == "failed":
                     raise ValueError("Empty or incomplete upstream response")
@@ -1153,28 +1234,39 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
 
             headers = {"X-Request-ID": trace["id"], "Cache-Control": "no-store", "X-Accel-Buffering": "no"}
             if not stream:
+                if mask:
+                    try:
+                        content = mask.restore(obj)
+                    except Exception:
+                        response.close()
+                        attempt.update(status='privacy_error', error_class='privacy_error')
+                        return fail(502, 'Contact restoration failed', 'privacy_error')
                 response.close()
                 completed("success")
                 return Response(bytes(content), status=last_status, content_type="application/json", headers=headers)
 
-            def generate(upstream=response, iterator=chunks, initial=first, tracker=scan):
+            def frames(iterator=chunks, initial=first, tracker=scan):
+                yield initial
+                if preflight_timeout:
+                    raise TimeoutError()
+                while not tracker.complete_frame:
+                    try:
+                        chunk = next(iterator)
+                    except StopIteration:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError()
+                    if chunk:
+                        tracker.feed(chunk)
+                        if tracker.has_output and "first_output_ms" not in attempt:
+                            attempt["first_output_ms"] = round((time.monotonic() - started) * 1000)
+                        yield chunk
+
+            def generate(upstream=response, tracker=scan):
                 state = "interrupted"
                 try:
-                    yield initial
-                    if preflight_timeout:
-                        raise TimeoutError()
-                    while not tracker.complete_frame:
-                        try:
-                            chunk = next(iterator)
-                        except StopIteration:
-                            break
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError()
-                        if chunk:
-                            tracker.feed(chunk)
-                            if tracker.has_output and "first_output_ms" not in attempt:
-                                attempt["first_output_ms"] = round((time.monotonic() - started) * 1000)
-                            yield chunk
+                    output = mask.events(frames()) if mask else frames()
+                    yield from inspector.events(output) if upstream_stream else output
                     state = "success" if tracker.done and tracker.has_output and not tracker.error else "truncated"
                     if state == "truncated":
                         yield b'\n\nevent: error\ndata: {"error":{"type":"gateway_stream_error","message":"Upstream stream ended without completion"}}\n\n'
@@ -1183,6 +1275,9 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
                     raise
                 except GatewayCancelled:
                     state = "cancelled"
+                except model_guard.Blocked as exc:
+                    state = exc.code
+                    yield b'\n\nevent: error\ndata: ' + json.dumps({'error': {'type': state, 'message': 'Model output blocked'}}).encode() + b'\n\n'
                 except TimeoutError:
                     state = "timeout"
                     yield b'\n\nevent: error\ndata: {"error":{"type":"gateway_timeout","message":"Request deadline exceeded"}}\n\n'
@@ -1211,6 +1306,9 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
         except Exception as exc:
             if response is not None:
                 response.close()
+            if isinstance(exc, model_guard.Blocked):
+                attempt.update(status=exc.code, error_class=exc.code, elapsed_ms=round((time.monotonic() - tick) * 1000))
+                return fail(403, exc.code, exc.code)
             if isinstance(exc, GatewayCancelled):
                 attempt.update(status="cancelled", elapsed_ms=round((time.monotonic() - tick) * 1000))
                 attempt['error_class'] = 'cancelled'
@@ -1233,4 +1331,6 @@ def dispatch(downstream, body, protocol, session, send, usage_callback, *, clien
         if status == 429:
             r.headers['Retry-After'] = str(max(1, math.ceil(denied.reset-time.time())))
         return r
+    if intent_denied:
+        return fail(422, intent_denied, intent_denied)
     return fail(last_status if last_status >= 400 else 502, "Available routes exhausted or request deadline reached", 'routes_exhausted')

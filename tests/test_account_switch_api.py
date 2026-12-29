@@ -417,6 +417,73 @@ def test_accounts_view_redacts_quota_diagnostics():
     assert row["quota"]["lastError"] == "Bearer [redacted] access_token=[redacted] HTTP 401"
 
 
+def test_account_quota_browser_rechecks_local_snapshot_without_probing(monkeypatch):
+    from types import SimpleNamespace
+    from core import account_pool
+    playwright = pytest.importorskip('playwright.sync_api')
+    now = 1_800_000_000
+    monkeypatch.setattr(account_pool, 'time', SimpleNamespace(time=lambda: now))
+    windows = {'fiveHour': dict(supported=True, remaining=0, resetAt=now + 60),
+               'sevenDay': dict(supported=True, remaining=0, resetAt=now + 120)}
+    _import_codex_account(email='dual@example.test', account_id='dual',
+                          quota={'status': 'supported', 'windows': windows})
+    _import_codex_account(email='tiny@example.test', account_id='tiny', access_token='tiny-test', refresh_token='tiny-ref',
+                          quota={'status': 'supported', 'windows': {
+                              'fiveHour': dict(supported=True, remaining=.25),
+                              'sevenDay': dict(supported=True, remaining=.001)}})
+    client = _client()
+    assert client.get('/api/accounts').get_json()['pool']['blocked'] == 1
+    requests = []
+    errors = []
+    origin = 'http://127.0.0.1:18787'
+
+    def route(r):
+        if not r.request.url.startswith(origin + '/'):
+            return r.abort()
+        path = r.request.url[len(origin):]
+        if path.startswith('/api/accounts'):
+            requests.append((r.request.method, path))
+        if r.request.method != 'GET':
+            return r.abort()
+        result = client.get(path, headers={'Accept-Language': 'en'})
+        r.fulfill(status=result.status_code, content_type=result.content_type, body=result.data)
+        result.close()
+
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch(channel='chrome', headless=True)
+        page = browser.new_page(locale='en-US', timezone_id='UTC')
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.set_default_timeout(8000)
+        page.clock.install()
+        page.route('**/*', route)
+        page.add_init_script("localStorage.setItem('aiswitch_onboarding_skip','1')")
+        page.goto(origin + '/#accounts')
+        page.locator('#accountsBody tr td:nth-child(4)').first.wait_for()
+        assert not errors
+        cells = page.locator('#accountsBody tr')
+        dual = cells.filter(has_text='dual@example.test').locator('td').nth(3)
+        tiny = cells.filter(has_text='tiny@example.test').locator('td').nth(3)
+        assert '0.25% / <0.01%' in tiny.inner_text()
+        assert '0% / 0%' in dual.inner_text() and 'Estimated recovery' in dual.inner_text()
+        now += 60
+        page.clock.fast_forward(61000)
+        dual.get_by_text('Window ended, balance unknown / 0%', exact=True).wait_for()
+        assert 'Quota exhausted' in dual.inner_text()
+        now += 60
+        page.clock.fast_forward(61000)
+        dual.get_by_text('Window ended, balance unknown / Window ended, balance unknown', exact=True).wait_for()
+        assert 'Quota exhausted' not in dual.inner_text() and 'Estimated recovery' not in dual.inner_text()
+        assert page.locator('#accountsStats .stat-value').all_inner_texts()[-2:] == ['2', '0']
+        assert requests == [('GET', '/api/accounts')] * 3
+        page.route('**/api/accounts', lambda r: r.abort(), times=1)
+        page.evaluate('refreshAccounts()')
+        assert 'Could not load accounts' in page.locator('#accountsBody').inner_text()
+        assert not page.locator('#accountsStats .stat-value').count()
+        assert not page.locator('#accountsTypeBar .account-tab').count()
+        assert not errors
+        browser.close()
+
+
 def test_account_providers_driven_by_registry():
     """The provider list must come from the adapter registry, not a hard-coded tuple."""
     body = _client().get("/api/accounts").get_json()

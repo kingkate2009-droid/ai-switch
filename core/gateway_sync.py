@@ -89,16 +89,23 @@ def normalize_config(name, raw):
     return {'mode': mode, 'base_url': origin.rstrip('/'), 'group_ids': ids, 'default_group_id': default}
 
 
-def choices(name):
+def choices(name, *, group_snapshot=None, eligibility=None):
     from core import gateway, downstream
     rows = []
-    for row in gateway.groups():
+    # Catalogs can render many tools at once. Share only within one preview;
+    # actual writes always revalidate live permissions and health via plan().
+    if eligibility is None:
+        eligibility = {}
+    for row in gateway.groups() if group_snapshot is None else group_snapshot:
         if row['protocol'] not in TOOL_PROTOCOLS.get(name, ()) or not row.get('enabled'):
             continue
-        owner = downstream.get_downstream_key(row['downstream_id'])
         model = gateway.exposed_model(row)
-        members = gateway.candidates(owner, model, row['protocol'])[1] if owner else []
-        if not members:
+        if row['id'] not in eligibility:
+            owner = downstream.get_downstream_key(row['downstream_id'])
+            eligible = owner and gateway.candidates(owner, model, row['protocol'])[1]
+            eligibility[row['id']] = (owner.get('name') or row['downstream_id']) if eligible else None
+        owner_name = eligibility[row['id']]
+        if owner_name is None:
             continue
         details = {}
         if name == 'kimi-code':
@@ -112,7 +119,7 @@ def choices(name):
                 continue
             details['context_window'] = int(min(windows))
         rows.append({'id': row['id'], 'name': row['name'], 'client_model': model, 'protocol': row['protocol'],
-                     'downstream_id': row['downstream_id'], 'downstream_name': owner.get('name') or row['downstream_id'], **details})
+                     'downstream_id': row['downstream_id'], 'downstream_name': owner_name, **details})
     return rows
 
 

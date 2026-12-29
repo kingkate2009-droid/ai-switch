@@ -24,6 +24,12 @@ function checkinHistoryRows(vendor) {
     });
   }
   append(vendor.checkin_log, '', vendor.name || vendor.id);
+  (vendor.checkin_accounts || []).forEach(function(account) {
+    Object.keys(account.checkin_log || {}).forEach(function(day) {
+      rows.push(Object.assign({}, account.checkin_log[day], {date: day, key_id: '', account_id: account.id,
+        account: 'Login · ' + (account.name || account.username || account.id)}));
+    });
+  });
   (vendor.keys || []).forEach(function(key) {
     append(key.checkin_log, String(key.id), 'Key · ' + (key.name || key.id));
     (key.site_checkin_records || (((key.checkin_status || {}).records) || [])).forEach(function(record) {
@@ -38,18 +44,23 @@ function checkinHistoryRows(vendor) {
   Object.values(window._browserCheckinJobs || {}).forEach(function(job) {
     if (String(job.vendor_id) !== String(vendor.id) || !job.date || browserCheckinActive(job.status)) return;
     var keyId = String(job.key_id || '');
+    var accountId = String(job.account_id || '');
     var error = ['success', 'done'].includes(job.status) ? '' : (job.code || job.status);
     // The persisted daily row is preferred when this exact outcome is present.
     if (rows.some(function(row) { return row.date === job.date && row.key_id === keyId
+      && String(row.account_id || '') === accountId
       && row.status === job.status && (row.error || '') === error; })) return;
     var key = (vendor.keys || []).find(function(item) { return String(item.id) === keyId; });
-    rows.push({date: job.date, key_id: keyId, account: keyId ? 'Key · ' + (key && key.name || keyId) : vendor.name || vendor.id,
+    var account = (vendor.checkin_accounts || []).find(item => String(item.id) === accountId);
+    rows.push({date: job.date, key_id: keyId, account_id: accountId,
+      account: accountId ? 'Login · ' + (account && (account.name || account.username) || accountId)
+        : keyId ? 'Key · ' + (key && key.name || keyId) : vendor.name || vendor.id,
       status: job.status, error: error, method: job.method || 'browser', ts: job.finished_at || job.started_at});
   });
   var info = (window._checkinData || {})[String(vendor.id)] || {};
   (info.siteRecords || []).forEach(function(record) {
     if (!record || !record.date) return;
-    var existing = rows.find(function(row) { return !row.key_id && row.date === record.date
+    var existing = rows.find(function(row) { return !row.key_id && !row.account_id && row.date === record.date
       && ['success', 'done'].includes(row.status); });
     if (existing) { if (existing.reward == null) existing.reward = record.reward; }
     else rows.push({date: record.date, account: vendor.name || vendor.id, status: 'success',
@@ -158,7 +169,8 @@ async function refreshBrowserCheckins() {
     if (!result || !Array.isArray(result.jobs)) return;
     window._browserCheckinJobs = {};
     result.jobs.forEach(function(job) {
-      var jobKey = job.key_id ? String(job.vendor_id) + ':' + String(job.key_id) : String(job.vendor_id);
+      var jobKey = job.account_id ? String(job.vendor_id) + ':account:' + String(job.account_id)
+        : job.key_id ? String(job.vendor_id) + ':' + String(job.key_id) : String(job.vendor_id);
       window._browserCheckinJobs[jobKey] = job;
     });
     if (typeof renderCheckinTable === 'function') renderCheckinTable();
@@ -171,12 +183,12 @@ async function refreshBrowserCheckins() {
   }
 }
 
-async function startBrowserCheckin(vendorId, keyId) {
+async function startBrowserCheckin(vendorId) {
   vendorId = String(vendorId);
   var vendor = (_checkinVendors || []).find(function(row) { return String(row.id) === vendorId; });
   var today = checkinToday();
   if (!vendor || !vendorSupportsBrowserCheckin(vendor) || vendorUnavailableForBrowserCheckin(vendor)
-      || vendorCheckedInToday(vendor, today, keyId)) return null;
+      || vendorCheckedInToday(vendor, today)) return null;
   delete _browserCheckinStartErrors[vendorId];
   var errorKey = 'checkin.browserStartFailed';
   var requestTimeout = null;
@@ -184,7 +196,7 @@ async function startBrowserCheckin(vendorId, keyId) {
     var controller = new AbortController();
     requestTimeout = setTimeout(function() { controller.abort(); }, 15000);
     var job = await api('/api/vendors/' + encodeURIComponent(vendorId) + '/checkin-browser', {
-      method: 'POST', body: JSON.stringify(keyId == null ? {} : {key_id: String(keyId)}), signal: controller.signal
+      method: 'POST', body: JSON.stringify({}), signal: controller.signal
     });
     clearTimeout(requestTimeout);
     requestTimeout = null;
@@ -194,8 +206,7 @@ async function startBrowserCheckin(vendorId, keyId) {
       else if (job && job.error === 'browser_checkin_disabled') errorKey = 'checkin.browserCode.browser_checkin_disabled';
       throw new Error('Browser check-in did not start');
     }
-    var jobKey = job.key_id ? vendorId + ':' + String(job.key_id) : vendorId;
-    window._browserCheckinJobs[jobKey] = job;
+    window._browserCheckinJobs[vendorId] = job;
     renderCheckinTable();
     showToast(_('checkin.browserHint'), 'info');
     await refreshBrowserCheckins();
@@ -276,25 +287,21 @@ async function browserCheckinAll() {
     var list = [];
     (_checkinVendors || []).forEach(function(vendor) {
       if (!vendorSupportsBrowserCheckin(vendor) || vendorUnavailableForBrowserCheckin(vendor)) return;
-      var keys = (vendor.keys || []).filter(function(key) {
-        return !key.archived && key.enabled !== false;
-      });
-      if (!keys.length) list.push({vendor: vendor, key: null});
-      else keys.forEach(function(key) { list.push({vendor: vendor, key: key}); });
+      // One supplier task uses the current browser login. API keys do not
+      // identify usernames/passwords and must never expand the task queue.
+      list.push(vendor);
     });
     if (!list.length) return;
     for (var i = 0; i < list.length; i++) {
-      var candidate = list[i];
-      var vendor = candidate.vendor;
-      var key = candidate.key;
+      var vendor = list[i];
       var today = checkinToday();
-      var jobKey = key ? String(vendor.id) + ':' + String(key.id) : String(vendor.id);
+      var jobKey = String(vendor.id);
       var old = window._browserCheckinJobs[jobKey];
-      if (vendorCheckedInToday(vendor, today, key && key.id)) continue;
+      if (vendorCheckedInToday(vendor, today)) continue;
       // A click with unknown outcome is never repeated by the batch runner.
       if (old && old.date === today && old.clicked && ['unverified', 'interrupted'].indexOf(old.status) !== -1) continue;
       var deadline = Date.now() + BROWSER_CHECKIN_TIMEOUT_MS;
-      var job = await startBrowserCheckin(String(vendor.id), key && key.id);
+      var job = await startBrowserCheckin(String(vendor.id));
       if (!job) continue;
       while (job && browserCheckinActive(job.status) && Date.now() < deadline) {
         await new Promise(function(resolve) { setTimeout(resolve, 1500); });
@@ -306,7 +313,7 @@ async function browserCheckinAll() {
         continue;
       }
       // A user cancellation ends the batch; a timeout is recorded as failure
-      // and deliberately advances to the next vendor/account.
+      // and deliberately advances to the next supplier.
       if (!job || job.status === 'cancelled' || job.status === 'interrupted') break;
     }
   } finally {

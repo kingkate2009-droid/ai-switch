@@ -1,4 +1,4 @@
-"""Single-turn, inline media input and speech output for verified direct chat targets."""
+"""Single-turn inline media and speech for explicitly selected direct targets."""
 import base64
 import io
 import json
@@ -10,6 +10,7 @@ from urllib.parse import quote
 import requests
 
 from core.gateway_transport import GatewayCancelled, GuardedAdapter, RequestGuard
+from core.endpoints import audio_model_task
 from core.providers import _openai_versioned_path, wire_path
 
 MODES = ('listen', 'watch', 'transcribe', 'speak')
@@ -24,9 +25,17 @@ def protocols(record, mode):
         'transcribe': ('audio', 'text', ('openai_audio',)),
         'speak': ('text', 'audio', ('openai_audio',)),
     }[mode]
-    # A generic audio endpoint probe cannot distinguish ASR from TTS.
-    return endpoints if all(record[side][kind] == {'supported': True, 'source': 'metadata'}
-                            for side, kind in [('inputs', source), ('outputs', target)]) else ()
+    task = audio_model_task(record.get('model'))
+    if mode != 'watch' and task == 'realtime':
+        return ()  # Session transports are not the bounded file APIs below.
+    direction = [record[side][kind] for side, kind in [('inputs', source), ('outputs', target)]]
+    if not all(cap.get('supported') is True for cap in direction):
+        return ()  # Explicit contradictory metadata always wins over a name.
+    if all(cap.get('source') == 'metadata' for cap in direction):
+        return endpoints
+    # Only a known directional name may fill missing metadata. This remains an
+    # untested inventory candidate, never gateway or health-check evidence.
+    return endpoints if mode == task else ()
 
 
 def duration(raw, video=False):
@@ -101,6 +110,7 @@ def stream(prepared, client_socket=None):
     started = time.monotonic()
     yield sse('ready', endpoint=endpoint)
     guard = RequestGuard(started + 60, client_socket)
+    received_response = False
     try:
         with requests.Session() as session:
             adapter = GuardedAdapter(guard)
@@ -108,6 +118,7 @@ def stream(prepared, client_socket=None):
                 session.mount(scheme, adapter)
             with session.post(prepared['url'], headers=prepared['headers'], **prepared['args'], stream=True,
                               timeout=guard.timeout(), allow_redirects=False) as response:
+                received_response = True
                 if response.status_code != 200:
                     yield sse('error', message=f'Upstream HTTP {response.status_code}')
                     return
@@ -133,6 +144,12 @@ def stream(prepared, client_socket=None):
                 raise ValueError('Missing text')
             yield sse('delta', text=text)
         yield sse('done', duration_ms=round((time.monotonic()-started)*1000))
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        if mode == 'speak' and not received_response:
+            yield sse('error', message='Media generation timed out' if isinstance(exc, requests.Timeout)
+                      else 'Media upstream connection failed')
+        else:
+            yield sse('error', message='Media request interrupted or invalid upstream response')
     except (ValueError, TypeError, KeyError, IndexError, requests.RequestException, TimeoutError, GatewayCancelled):
         yield sse('error', message='Media request interrupted or invalid upstream response')
     finally:

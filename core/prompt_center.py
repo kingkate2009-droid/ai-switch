@@ -78,6 +78,10 @@ def package_files(item):
 def listing():
     custom = data.load_kv_payload(STORE, {}).get('items', {})
     rows = [dict(id=k, builtin=k in BUILTINS, **v) for k, v in {**BUILTINS, **custom}.items()]
+    from core.prompt_updates import items
+    for ident, item in items().items():
+        rows.append(dict(id=ident, builtin=True, external=True,
+                         **{k: v for k, v in item.items() if k not in ('expected', 'digest')}))
     return sorted(rows, key=lambda row: (not row.get('original',False), -row.get('stars',0)))
 
 

@@ -1,15 +1,12 @@
+import json
 import random
 import re
 import threading
-import warnings
 from contextlib import contextmanager
 from typing import Optional
 from urllib.parse import quote, urlparse
 
 import requests
-from requests.packages.urllib3.exceptions import InsecureRequestWarning
-
-warnings.filterwarnings("ignore", category=InsecureRequestWarning)
 
 # Short, low-cost probe texts — pick randomly so checks are not identical every run
 _PROBE_PROMPTS = (
@@ -68,7 +65,8 @@ def _new_session() -> requests.Session:
     s = getattr(_session_local, "session", None)
     if s is None:
         s = requests.Session()
-        s.verify = False
+        # Requests also honors REQUESTS_CA_BUNDLE for private PKI.
+        s.verify = True
         # Several NewAPI deployments block Requests' default
         # ``python-requests/*`` user agent at their WAF before authentication.
         # Use a stable product UA so probes match normal SDK traffic.
@@ -689,6 +687,25 @@ def _requires_agentic_request(body: str) -> bool:
     ))
 
 
+def _inspect_probe(response=None, *, preview=None):
+    """Inspect only observed data; never extend a streaming health probe."""
+    from core.model_guard import probe_inspector
+    inspector = probe_inspector.get()
+    if inspector is None:
+        return
+    try:
+        if preview is None:
+            inspector.inspect(response.json())
+        else:
+            for line in preview.splitlines():
+                if line.startswith('data:') and line[5:].strip() != '[DONE]':
+                    inspector.inspect(json.loads(line[5:]))
+        inspector.finish()
+    except (ValueError, AttributeError, TypeError):
+        # A bounded preview often ends inside a JSON event.
+        return
+
+
 def _probe_chat_completions(url: str, headers: dict, models_to_try: Optional[list[str]] = None) -> tuple:
     # Use the URL as-is if it already contains a version path
     chat_url = text_wire_url('openai_chat', url)
@@ -713,6 +730,7 @@ def _probe_chat_completions(url: str, headers: dict, models_to_try: Optional[lis
             r = _new_session().post(chat_url, json=payload, headers=headers, timeout=get_probe_timeout())
             last_model_name = model or "(none)"
             if r.status_code == 200:
+                _inspect_probe(r)
                 try:
                     data = r.json()
                     msg = data.get("choices", [{}])[0].get("message", {}).get("content", "")
@@ -747,6 +765,7 @@ def _probe_chat_completions(url: str, headers: dict, models_to_try: Optional[lis
                     timeout=get_probe_timeout(),
                 )
                 if r.status_code == 200:
+                    _inspect_probe(r)
                     return True, f"[{model}] agentic tool-call request ok"
                 body = r.text[:500]
             if _is_model_error(body):
@@ -773,7 +792,6 @@ def _probe_chat_completions(url: str, headers: dict, models_to_try: Optional[lis
                 return False, last_model_err
             return False, "No compatible model found (key group may have no channel)"
         return False, last_model_err or "No compatible model found"
-        return False, "Connection refused"
     except requests.exceptions.Timeout:
         return False, "Timeout"
     except Exception as e:
@@ -842,7 +860,8 @@ def _probe_responses(url: str, headers: dict, models_to_try: Optional[list[str]]
                         r.close()
                     except Exception:
                         pass
-                preview = (text or "stream ok")[:160].replace("\n", " ")
+                _inspect_probe(preview=text)
+                preview = 'stream ok' if 'function_call' in text or 'tool_call' in text else (text or 'stream ok')[:160].replace('\n', ' ')
                 return True, f"[responses:{model or 'default'}] {preview}"
             body = ""
             try:
@@ -977,6 +996,7 @@ def probe_anthropic(url: str, api_key: str, models_to_try: Optional[list[str]] =
             last_code = r.status_code
             last_body = r.text[:300]
             if r.status_code == 200:
+                _inspect_probe(r)
                 try:
                     content = r.json().get("content", [])
                     msg = ""
@@ -1016,6 +1036,7 @@ def probe_anthropic(url: str, api_key: str, models_to_try: Optional[list[str]] =
                 last_code = r.status_code
                 last_body = r.text[:300]
                 if r.status_code == 200:
+                    _inspect_probe(r)
                     return True, f"[{model}] agentic tool-call request ok"
             if r.status_code in (401, 403):
                 body_lower = last_body.lower()
@@ -1035,8 +1056,6 @@ def probe_anthropic(url: str, api_key: str, models_to_try: Optional[list[str]] =
         if all_model_errors:
             return False, "No compatible model found"
         return False, f"HTTP {last_code}: {last_body}" if last_body else "No compatible model found"
-    except requests.exceptions.ConnectionError:
-        return False, "Connection refused"
     except requests.exceptions.Timeout:
         return False, "Timeout"
     except Exception as e:
@@ -1060,6 +1079,7 @@ def probe_gemini(url: str, api_key: str, models_to_try: Optional[list[str]] = No
             last_code = r.status_code
             last_body = r.text[:300]
             if r.status_code == 200:
+                _inspect_probe(r)
                 try:
                     msg = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
                     if not msg:
@@ -1079,8 +1099,6 @@ def probe_gemini(url: str, api_key: str, models_to_try: Optional[list[str]] = No
                 continue
             return False, f"HTTP {r.status_code}: {last_body}"
         return False, "No compatible model found" if not last_body else f"HTTP {last_code}: {last_body}"
-    except requests.exceptions.ConnectionError:
-        return False, "Connection refused"
     except requests.exceptions.Timeout:
         return False, "Timeout"
     except Exception as e:
@@ -1347,6 +1365,28 @@ def _models_from_freeai_inventory(data, profile: dict):
     return [row[2] for row in buckets]
 
 
+class _ScannedModels(list):
+    """Keep the list-of-IDs contract and carry only this response's controls."""
+
+    def __init__(self, rows, *, google=False):
+        from core.model_efforts import declared_reasoning
+        super().__init__()
+        self.reasoning = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            mid = row.get('name' if google else 'id')
+            if not isinstance(mid, str) or not mid:
+                continue
+            if google:
+                mid = mid.removeprefix('models/')
+            elif not _is_inventory_model(mid):
+                continue
+            self.append(mid)
+            if controls := declared_reasoning(row):
+                self.reasoning[mid] = controls
+
+
 def _scan_models_openai(url: str, headers: dict) -> list[str]:
     _set_scan_status(False)
     root = normalize_api_url(url)
@@ -1367,9 +1407,8 @@ def _scan_models_openai(url: str, headers: dict) -> list[str]:
                     return ids
             raw = data.get("data", []) if isinstance(data, dict) else data
             if isinstance(raw, list):
-                ids = [m.get("id", "") for m in raw if isinstance(m, dict) and m.get("id")]
                 _set_scan_status(True)
-                return [m for m in ids if _is_inventory_model(m)]
+                return _ScannedModels(raw)
             _set_scan_status(False, "HTTP 200 model inventory has invalid response shape")
         else:
             _set_scan_status(False, f"HTTP {r.status_code} on {models_url}: {(r.text or '')[:1000]}")
@@ -1435,9 +1474,8 @@ def _scan_models_anthropic(url: str, api_key: str) -> list[str]:
                 if not isinstance(raw, list):
                     last_error = f"HTTP 200 model inventory has invalid response shape on {models_url}"
                     continue
-                ids = [m.get("id", "") for m in raw if isinstance(m, dict) and m.get("id")]
                 _set_scan_status(True)
-                return [m for m in ids if _is_inventory_model(m)]
+                return _ScannedModels(raw)
             except Exception as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
                 continue
@@ -1465,8 +1503,7 @@ def scan_models(check_type: str, url: str, api_key: str) -> list[str]:
                 raw = data.get("models", []) if isinstance(data, dict) else data
                 if isinstance(raw, list):
                     _set_scan_status(True)
-                    return [m.get("name", "").replace("models/", "") for m in raw
-                            if isinstance(m, dict) and m.get("name")]
+                    return _ScannedModels(raw, google=True)
                 _set_scan_status(False, "HTTP 200 model inventory has invalid response shape")
             else:
                 _set_scan_status(False, f"HTTP {r.status_code} on {models_url}: {(r.text or '')[:1000]}")

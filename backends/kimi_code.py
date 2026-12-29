@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from backends.base import BackendAdapter
+from core.model_efforts import model_reasoning
 
 log = logging.getLogger(__name__)
 
@@ -221,6 +222,7 @@ def _context_size(model: str, vendor: dict) -> int:
 
 def _list_models(key: dict, vendor: dict) -> list[str]:
     from core.data import get_enabled_models, list_model_ids
+    from core.model_guard import allowed_models
     from backends.base import is_forced_key
     ids = []
     try:
@@ -235,13 +237,13 @@ def _list_models(key: dict, vendor: dict) -> list[str]:
     ids = [str(m).strip() for m in ids if str(m).strip()]
     ids = [m for m in ids if _selected_kimi_endpoint(vendor, key, m)]
     if ids:
-        return ids
+        return allowed_models(vendor.get('id'), ids)
     if _is_kimi_like(vendor) and not isinstance(key.get("sync_models"), list):
-        return [m for m in (x[0] for x in _DEFAULT_KIMI_MODELS)
-                if _selected_kimi_endpoint(vendor, key, m)]
+        return allowed_models(vendor.get('id'), [m for m, *_ in _DEFAULT_KIMI_MODELS
+                                                 if _selected_kimi_endpoint(vendor, key, m)])
     # generic fallback
     dm = (key.get("default_model") or "").strip()
-    return [dm] if dm and _selected_kimi_endpoint(vendor, key, dm) else []
+    return allowed_models(vendor.get('id'), [dm]) if dm and _selected_kimi_endpoint(vendor, key, dm) else []
 
 
 def _selected_kimi_endpoint(vendor: dict, key: dict, model: str) -> str:
@@ -329,6 +331,7 @@ class KimiCodeAdapter(BackendAdapter):
         for mk in list(models.keys()):
             if str(mk).startswith(pid + "/") or (isinstance(models.get(mk), dict) and models[mk].get("provider") == pid):
                 del models[mk]
+        inline = {m.get('id'): m for m in key.get('models') or [] if isinstance(m, dict)}
         for mid in _list_models(key, vendor):
             endpoint = _selected_kimi_endpoint(vendor, key, mid)
             model_pid = pid
@@ -342,11 +345,18 @@ class KimiCodeAdapter(BackendAdapter):
                 "max_context_size": _context_size(mid, vendor),
                 "display_name": f"{vendor.get('name') or vendor.get('provider') or 'AI'}: {key.get('name') or kid} / {mid}",
             }
-            if ptype == "kimi":
-                mentry["capabilities"] = ["thinking", "image_in", "video_in", "tool_use"]
-                if mid == "k3":
-                    mentry["support_efforts"] = ["low", "high", "max"]
-                    mentry["default_effort"] = "high"
+            model = mentry['model']
+            controls = model_reasoning(vendor, key, model, inline.get(model)) or {}
+            if ptype == 'kimi':
+                mentry['capabilities'] = ['image_in', 'video_in', 'tool_use']
+            if controls.get('supported', ptype == 'kimi'):
+                mentry.setdefault('capabilities', []).insert(0, 'thinking')
+                # Kimi Code handles off separately and has no minimal intensity.
+                levels = [v for v in controls.get('effort', []) if v not in ('none', 'minimal')]
+                if levels:
+                    mentry['support_efforts'] = levels
+                if 'none' in controls.get('effort', []):
+                    mentry['off_effort'] = 'none'
             models[alias] = mentry
 
         # set default_model if unset and this is kimi-like primary/first

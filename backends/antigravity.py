@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer, read_config
 import json
 import os
 import subprocess
@@ -19,10 +20,7 @@ class AntigravityAdapter(BackendAdapter):
         return Path.home() / ".gemini" / "config" / "mcp_config.json"
 
     def _load_settings(self) -> dict:
-        if self._settings_path.exists():
-            with open(self._settings_path) as f:
-                return json.load(f)
-        return {}
+        return read_config(self._settings_path)
 
     def on_key_added(self, vendor: dict, key: dict) -> None:
         if not key.get("api_key") or not key.get("enabled", True):
@@ -39,7 +37,7 @@ class AntigravityAdapter(BackendAdapter):
             if base and "generativelanguage.googleapis.com" not in base:
                 settings["GOOGLE_GEMINI_BASE_URL"] = base
         self._settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._settings_path, "w") as f:
+        with atomic_writer(self._settings_path, validate=True) as f:
             json.dump(settings, f, indent=2)
 
     def on_key_removed(self, vendor: dict, key: dict) -> None:
@@ -56,7 +54,7 @@ class AntigravityAdapter(BackendAdapter):
         settings.pop("GEMINI_API_KEY", None)
         settings.pop("GOOGLE_GEMINI_BASE_URL", None)
         self._settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._settings_path, "w") as f:
+        with atomic_writer(self._settings_path, validate=True) as f:
             json.dump(settings, f, indent=2)
 
     def reconcile(self) -> None:
@@ -72,7 +70,7 @@ class AntigravityAdapter(BackendAdapter):
         settings.pop("GOOGLE_GEMINI_BASE_URL", None)
         if removed is not None:
             self._settings_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self._settings_path, "w") as f:
+            with atomic_writer(self._settings_path, validate=True) as f:
                 json.dump(settings, f, indent=2)
 
     def sync_from_backend(self) -> list[dict]:

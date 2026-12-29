@@ -33,6 +33,14 @@ def clean_store():
     data._save_data({"vendors": [], "settings": {}, "backends": {}})
     health_checker.invalidate_health_cache_snapshot()
     yield
+    # Keep a queued push from reading the next test's inventory, or using
+    # SQLite while the temporary home is being removed on interpreter exit.
+    import backends
+    with backends._reconcile_request_lock:
+        worker = backends._reconcile_worker
+    if worker is not None:
+        worker.join(timeout=60)
+        assert not worker.is_alive(), 'backend reconcile still running at test teardown'
     data._invalidate_doc_cache()
     pricing.clear_pricing_cache()
     health_checker.invalidate_health_cache_snapshot()

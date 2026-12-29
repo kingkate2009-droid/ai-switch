@@ -519,9 +519,12 @@ def _probe_model_with_retry(check_type: str, api_url: str, api_key: str, model: 
 
 
 def _probe_endpoint_with_retry(endpoint: str, api_url: str, api_key: str, model: str) -> tuple:
+    from core.model_guard import probe_inspector
     attempts = _network_retry_attempts()
     last_err = ""
     for i in range(attempts):
+        if inspector := probe_inspector.get():
+            inspector.check()
         healthy, msg = probe_single_model_endpoint(endpoint, api_url, api_key, model)
         if healthy:
             return healthy, msg
@@ -602,7 +605,7 @@ def _slim_key_updates_for_bulk(updates: dict) -> dict:
     if not isinstance(updates, dict):
         return {}
     out = {}
-    for k in ("enabled", "models", "default_model", "disabled_models", "sync_models", "check_model", "check_models"):
+    for k in ("enabled", "models", "model_metadata", "default_model", "disabled_models", "sync_models", "check_model", "check_models"):
         if k in updates:
             out[k] = updates[k]
     if updates.get("_replace_model_state"):
@@ -660,6 +663,7 @@ def check_model_endpoints(
     if not model:
         return {"error": "Model id required", "model": model, "checks": {}}
 
+    from core import model_guard
     set_probe_vendor(vendor, vendor_headers(vendor))
     checks = {}
     detected = []
@@ -672,7 +676,17 @@ def check_model_endpoints(
         candidates = list(candidates[:2])
     for endpoint in candidates:
         t0 = time.time()
-        healthy, message = _probe_endpoint_with_retry(endpoint, str(vendor.get("proxy_target") or vendor.get("api_url") or ""), key.get("api_key") or "", model)
+        inspector = model_guard.Inspector(vendor_id, key_id, model, 'health')
+        token = model_guard.probe_inspector.set(inspector)
+        try:
+            inspector.check()
+            healthy, message = _probe_endpoint_with_retry(endpoint, str(vendor.get("proxy_target") or vendor.get("api_url") or ""), key.get("api_key") or "", model)
+            if not healthy and (message == 'model_quarantined' or str(message).startswith('guard_')):
+                raise model_guard.Blocked(message)
+        except model_guard.Blocked as exc:
+            return {'skipped': True, 'error': exc.code, 'model': model, 'checks': {}}
+        finally:
+            model_guard.probe_inspector.reset(token)
         rec = {
             "healthy": bool(healthy),
             "latency_ms": int((time.time() - t0) * 1000),
@@ -880,6 +894,22 @@ def _gptish_models(key_entry: dict) -> list[str]:
             if low.startswith(("gpt-", "o1", "o3", "o4")) or "codex" in low:
                 out.insert(0, extra)
     return out
+
+
+def _refreshed_metadata(key, scanned, models):
+    """Replace discovered controls only on successful scans, retaining manual metadata."""
+    previous = key.get('model_metadata') or {}
+    discovered = getattr(scanned, 'reasoning', {})
+    result = {}
+    for mid in models:
+        old = previous.get(mid)
+        entry = dict(old) if isinstance(old, dict) else {}
+        entry.pop('_inventory', None)
+        if mid in discovered:
+            entry['_inventory'] = {'reasoning': discovered[mid]}
+        if entry:
+            result[mid] = entry
+    return result
 
 
 def _merge_model_ids(*lists) -> list[str]:
@@ -1148,9 +1178,14 @@ def _check_key_health_inner(
             selected_sync = [model_id_of(m) for m in selected_sync if model_id_of(m) in model_set]
     endpoint_results = []
     cache_key = f"{vendor_id}:{key_id}"
+    from core import model_guard
+    allowed = model_guard.allowed_models(vendor_id, probe_pool)
+    if probe_pool and not allowed:
+        return {'key_id': key_id, 'vendor_id': vendor_id, 'healthy': None, 'skipped': True,
+                'skip_reason': 'model_quarantined'}
     ordered_models = _build_probe_order(
         check_models=check_models,
-        inventory=probe_pool,
+        inventory=allowed,
         default_model=default_model,
         prefer_gptish=False,
     )
@@ -1165,6 +1200,8 @@ def _check_key_health_inner(
     ordered_models = ordered_models[:cap]
     for mid in ordered_models:
         matrix = check_model_endpoints(vendor_id, key_id, mid, persist=False, fail_fast=True)
+        if matrix.get('skipped'):
+            continue
         previous = endpoint_caps.get(mid) if isinstance(endpoint_caps.get(mid), dict) else {}
         mode = str(previous.get("mode") or "auto").lower()
         selected = list(previous.get("selected") or [])
@@ -1207,6 +1244,9 @@ def _check_key_health_inner(
         if matrix.get("hard_fail") or (fail_msg and _is_hard_key_failure(fail_msg)):
             break
 
+    if ordered_models and not endpoint_results:
+        return {'key_id': key_id, 'vendor_id': vendor_id, 'healthy': None, 'skipped': True,
+                'skip_reason': 'model_quarantined'}
     key_healthy = any(bool(r.get("healthy")) for r in endpoint_results)
     failed_now = {r["model"] for r in endpoint_results if not r.get("healthy")}
     healthy_now = {r["model"] for r in endpoint_results if r.get("healthy")}
@@ -1231,11 +1271,7 @@ def _check_key_health_inner(
             "default_model": default_model,
             "check_model": check_model,
             "check_models": check_models,
-            "model_metadata": {
-                str(mid): value
-                for mid, value in (key_entry.get("model_metadata") or {}).items()
-                if str(mid) in set(models) and isinstance(value, dict)
-            },
+            "model_metadata": _refreshed_metadata(key_entry, scanned, models),
         })
         if isinstance(selected_sync, list):
             updates["sync_models"] = selected_sync
@@ -1370,7 +1406,7 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
             "disabled_models": [m for m in key_entry.get("disabled_models") or [] if m in model_set],
             "model_health": {m: r for m, r in (key_entry.get("model_health") or {}).items() if m in model_set},
             "endpoint_capabilities": {m: r for m, r in (key_entry.get("endpoint_capabilities") or {}).items() if m in model_set},
-            "model_metadata": {m: r for m, r in (key_entry.get("model_metadata") or {}).items() if m in model_set and isinstance(r, dict)},
+            "model_metadata": _refreshed_metadata(key_entry, scanned, models),
             "check_model": key_entry.get("check_model") if key_entry.get("check_model") in model_set else "",
             "check_models": [m for m in key_entry.get("check_models") or [] if m in model_set],
             "_replace_model_state": True,
@@ -1388,8 +1424,15 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
     fail_models = []
     endpoint_capabilities = dict(key_entry.get("endpoint_capabilities") or {})
 
-    for mid in models:
+    from core import model_guard
+    allowed = model_guard.allowed_models(vendor_id, models)
+    if models and not allowed:
+        return {'vendor_id': vendor_id, 'key_id': key_id, 'skipped': True, 'error': 'model_quarantined',
+                'ok': 0, 'fail': 0, 'results': []}
+    for mid in allowed:
         matrix = check_model_endpoints(vendor_id, key_id, mid, persist=False)
+        if matrix.get('skipped'):
+            continue
         checks = matrix.get("checks") or {}
         previous = endpoint_capabilities.get(mid) if isinstance(endpoint_capabilities.get(mid), dict) else {}
         mode = str(previous.get("mode") or "auto").lower()
@@ -1452,6 +1495,9 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
             fail_models.append(mid)
             disabled.add(mid)
 
+    if allowed and not results:
+        return {'vendor_id': vendor_id, 'key_id': key_id, 'skipped': True, 'error': 'model_quarantined',
+                'ok': 0, 'fail': 0, 'results': []}
     # Persist: keep full models list in system; failed models only go into disabled_models
     updates = {
         "disabled_models": sorted(disabled),
@@ -1514,7 +1560,8 @@ def check_key_models(vendor_id: str, key_id: str) -> dict:
     # Rebuild backend configs from the current system state. This is important
     # for single-slot adapters: model-level failures must select the same
     # primary/backup key as a normal full push.
-    reconcile_all()
+    from backends import reconcile_all_async
+    reconcile_all_async()
 
     return {
         "vendor_id": vendor_id,
@@ -1892,6 +1939,7 @@ def check_all_keys(
                     skipped += 1
 
     if probed:
+        _report_progress('saving_keys')
         auto_disable = bool((get_settings() or {}).get("health_auto_disable"))
         bulk_updates = []
         cache_updates = []
@@ -1960,11 +2008,13 @@ def check_all_keys(
         except Exception:
             import logging
             logging.getLogger(__name__).exception("bulk health persist failed")
+        _report_progress('saving_health')
         with _lock:
             cache = _load_cache()
             for row in cache_updates:
                 cache[f"{row.get('vendor_id')}:{row.get('key_id')}"] = row
             _save_cache(cache)
+        _report_progress('routes')
         # Never block the health run on slow backend file rewrites — push async.
         try:
             from backends import reconcile_all_async
@@ -1992,15 +2042,16 @@ def check_all_keys(
     # the UI keeps it across refreshes. Do this outside the per-key lock.
     try:
         from core.providers import check_vendor_availability
-        from core.data import update_vendor
+        from core.data import update_vendor_availability_bulk
         vendor_ids = {}
         for _v, _k in targets:
             vendor_ids[str(_v.get("id"))] = _v
         # Only vendors actually probed in this round need an availability
         # refresh. Due-only ticks must not probe every skipped vendor again.
         probed_vendor_ids = {str(row.get("vendor_id")) for row in results if not row.get("skipped")}
-        vendor_ids = {vid: v for vid, v in vendor_ids.items() if vid in probed_vendor_ids}
+        vendor_ids = {vid: dict(v) for vid, v in vendor_ids.items() if vid in probed_vendor_ids}
         if vendor_ids:
+            _report_progress('availability')
             avails = {}
             with ThreadPoolExecutor(
                 max_workers=min(6, len(vendor_ids)),
@@ -2012,11 +2063,8 @@ def check_all_keys(
                         avails[futs[fut]] = fut.result()
                     except Exception:
                         continue
-            for vid, av in avails.items():
-                try:
-                    update_vendor(vid, availability=av, availability_checked_at=(av or {}).get("checked_at") or "")
-                except Exception:
-                    continue
+            _report_progress('saving_availability')
+            update_vendor_availability_bulk(vendor_ids, avails)
     except Exception:
         try:
             import logging

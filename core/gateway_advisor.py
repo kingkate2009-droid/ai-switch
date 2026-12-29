@@ -8,6 +8,7 @@ from core.gateway_transport import GatewayCancelled
 
 
 def suggest(group, members, requirements, body, deadline, send, limits, usage_callback):
+    from core.model_guard import Inspector, Blocked
     from core.gateway import identity, cooldowns, _context_limit, response_chunks, _observe_attempt_usage, _attempt_cost
 
     locked = cooldowns()
@@ -35,6 +36,8 @@ def suggest(group, members, requirements, body, deadline, send, limits, usage_ca
     info['vendor_name'] = advisor['vendor'].get('name', '')
     try:
         price = budget.quote(dict(advisor,payload=payload), _context_limit(advisor)) if any('usd' in p for p in limits.values()) else None
+        inspector = Inspector.member(advisor, 'advisor')
+        inspector.check()
         settle = budget.admit(limits, True, price)
         info.update(sent=True, reason='advisor_invalid')
         response = send(advisor,payload,'openai_chat',end)
@@ -54,6 +57,8 @@ def suggest(group, members, requirements, body, deadline, send, limits, usage_ca
             return members, info
         if settle:
             settle(counts)
+        inspector.inspect(obj)
+        inspector.finish()
         choice = obj['choices'][0]
         if choice.get('finish_reason') not in (None, 'stop') or choice['message'].get('tool_calls'):
             return members, info
@@ -68,6 +73,9 @@ def suggest(group, members, requirements, body, deadline, send, limits, usage_ca
         chosen = options[index]
         info.update(reason='advisor_chosen', first={k:chosen[k] for k in ('vendor_id','key_id','model')})
         return [chosen]+[m for m in members if m is not chosen], info
+    except Blocked as exc:
+        info['reason'] = exc.code
+        return members, info
     except GatewayCancelled:
         info['reason'] = 'cancelled'
         return members, info

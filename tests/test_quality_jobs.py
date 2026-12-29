@@ -1,5 +1,7 @@
+import json
 import threading
 import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -10,10 +12,11 @@ from core import model_quality as quality
 from app import app
 
 
-@pytest.mark.parametrize('mode,expected', [
-    ('headers', 'timeout'), ('body', 'timeout'), ('disconnect', 'transport_error'),
+@pytest.mark.parametrize('mode,expected,phase', [
+    ('headers', 'timeout', 'waiting_headers'), ('empty', 'timeout', 'waiting_body'),
+    ('body', 'timeout', 'reading_body'), ('disconnect', 'transport_error', 'reading_body'),
 ])
-def test_real_http_wait_and_disconnect_classification(monkeypatch, mode, expected):
+def test_real_http_wait_and_disconnect_classification(monkeypatch, mode, expected, phase):
     release = threading.Event()
     calls = []
     class Handler(BaseHTTPRequestHandler):
@@ -28,7 +31,12 @@ def test_real_http_wait_and_disconnect_classification(monkeypatch, mode, expecte
                 return
             self.send_response(200)
             self.send_header('Content-Length', '100')
+            self.send_header('X-Request-Id', 'synthetic-key')
+            self.send_header('Set-Cookie', 'private-cookie')
             self.end_headers()
+            if mode == 'empty':
+                release.wait(3)
+                return
             self.wfile.write(b'{')
             self.wfile.flush()
             if mode == 'body':
@@ -50,12 +58,86 @@ def test_real_http_wait_and_disconnect_classification(monkeypatch, mode, expecte
         assert error.value.attempts == 1
         assert str(error.value) == expected
         assert calls == ['/v1/chat/completions']
+        trace, = error.value.request_trace
+        assert trace['phase'] == phase
+        assert datetime.fromisoformat(trace['started_at']).tzinfo == timezone.utc
+        if mode == 'headers':
+            assert not {'headers_ms', 'http_status', 'request_ids'} & trace.keys()
+        else:
+            assert trace['http_status'] == 200
+            assert trace['request_ids'] == {'x-request-id': 'sha256:2ee8f42267a36351'}
+            assert 0 <= trace['headers_ms'] <= trace['elapsed_ms']
+        if mode in ('body', 'disconnect'):
+            assert trace['headers_ms'] <= trace['first_body_ms'] <= trace['elapsed_ms']
+        else:
+            assert 'first_body_ms' not in trace
+        assert all(secret not in str(trace) for secret in ('synthetic-key', 'private-cookie', 'local-prompt'))
     finally:
         release.set()
         session.close()
         server.shutdown()
         server.server_close()
         worker.join(2)
+
+
+def test_saved_report_separates_retry_and_rejection_without_raw_diagnostics(monkeypatch):
+    calls = []
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            calls.append('tools' in payload)
+            status, body = [
+                (403, b'non_agentic_blocked'),
+                (200, b'{"choices":[{"message":{"content":"ok"}}]}'),
+                (429, b'private-diagnostic'),
+            ][len(calls) - 1]
+            self.send_response(status)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Request-Id', 'demo-req')
+            self.send_header('X-Request-Id', 'synthetic-key')
+            self.end_headers()
+            self.wfile.write(body)
+
+    saved = {}
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server, requests.Session() as session:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        session.trust_env = False
+        vendor = {'keys': [{'id': 'k', 'api_key': 'synthetic-key'}],
+                  'api_url': f'http://127.0.0.1:{server.server_port}'}
+        monkeypatch.setattr(quality, '_new_session', lambda: session)
+        monkeypatch.setattr(quality, 'get_vendor', lambda _: vendor)
+        monkeypatch.setattr(quality, 'model_is_verified_usable', lambda *a: True)
+        monkeypatch.setattr(quality, 'effective_model_endpoints', lambda *a, **kw: ['openai_chat'])
+        monkeypatch.setattr(quality, 'get_model_price', lambda _: {'known': False})
+        def save(*args):
+            record = args[-2]
+            saved.update(record)
+            return record
+        monkeypatch.setattr(quality, 'update_model_quality_score', save)
+        try:
+            report = quality.evaluate_model_quality('v', 'k', 'local-model', job_id='local-job')
+        finally:
+            server.shutdown()
+            worker.join(2)
+
+    assert calls == [False, True, False]
+    assert saved['results'] == report['results']
+    assert report['request_count'] == 3 and report['estimated_cost_usd'] is None
+    success, rejected, *skipped = report['results']
+    assert success['answer'] == 'ok' and rejected['reason'] == 'rate_limited'
+    assert all(s['request_count'] == 0 and 'request_trace' not in s for s in skipped)
+    assert [t['http_status'] for t in success['request_trace']] == [403, 200]
+    assert rejected['request_trace'][0]['http_status'] == 429
+    for attempt in success['request_trace'] + rejected['request_trace']:
+        assert attempt['phase'] == 'body_complete'
+        assert 0 <= attempt['headers_ms'] <= attempt['first_body_ms'] <= attempt['elapsed_ms']
+        assert attempt['request_ids']['request-id'] == 'sha256:9cdbbf2e9e46bbf5'
+    assert all(secret not in json.dumps(report) for secret in
+               ('synthetic-key', 'demo-req', 'private-diagnostic', 'non_agentic_blocked'))
 
 
 def wait_for(predicate):
@@ -171,10 +253,13 @@ def test_cancel_preserves_old_report_and_auth_failure_stops(monkeypatch):
     key = {'id': 'k', 'api_key': 'secret'}
     monkeypatch.setattr(quality, 'get_vendor', lambda _: {'keys': [key], 'api_url': 'https://example.invalid'})
     monkeypatch.setattr(quality, 'model_is_verified_usable', lambda *a: True)
-    monkeypatch.setattr(quality, 'effective_model_endpoints', lambda *a: ['openai_chat'])
+    monkeypatch.setattr(quality, 'effective_model_endpoints', lambda *a, **kw: ['openai_chat'])
     monkeypatch.setattr(quality, 'get_model_price', lambda _: {'known': False})
     saved, called = [], []
-    monkeypatch.setattr(quality, 'update_model_quality_score', lambda *a: saved.append(a))
+    def save(*args):
+        saved.append(args)
+        return args[-2]
+    monkeypatch.setattr(quality, 'update_model_quality_score', save)
     def rejected(*a):
         called.append(1)
         raise quality.QualityRequestError('http_error', 403)
@@ -186,7 +271,7 @@ def test_cancel_preserves_old_report_and_auth_failure_stops(monkeypatch):
     result = quality.evaluate_model_quality('v', 'k', 'm', progress=events.append)
     assert len(called) == 1
     assert result['request_count'] == 1
-    assert result['skipped_count'] == 11
+    assert result['skipped_count'] == 43
     assert result['reliability'] == 0
     assert events[0]['phase'] == 'requesting'
     assert events[-1]['phase'] == 'saving'

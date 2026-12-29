@@ -3,8 +3,11 @@ if (globalThis.__AI_SWITCH_CHECKIN_SITE_LOADED__) return;
 globalThis.__AI_SWITCH_CHECKIN_SITE_LOADED__ = true;
 
 const BUTTON = /签到|簽到|check[\s-]?in/i;
-const DONE = /(?:今日|今天)?\s*(?:已签到|已簽到)|already\s+checked\s+in(?:\s+today)?|checked\s+in\s+today/i;
+// Require today's completion: calendar legends/history saying only "已签到"
+// or "已连续签到" do not prove that today's reward has been claimed.
+const DONE = /(?:今日|今天)\s*(?:已经|已經|已)\s*(?:领取|領取|签到|簽到)|already\s+checked\s+in(?:\s+today)?|checked\s+in\s+today|(?:already\s+)?claimed\s+today/i;
 const DONE_LABEL = /(?:^|\n)\s*(?:checked\s+in|today\s+you\s+(?:have\s+)?checked\s+in)\s*[.!]?\s*(?:\n|$)/im;
+const DONE_CONTROL = /^(?:(?:今日|今天)\s*)?(?:已经|已經|已)\s*(?:签到|簽到)(?:\s*[✓✔✅！!。.])?$|^(?:already\s+)?checked\s+in(?:\s+today)?[.!]?$/i;
 const SUCCESS = /(?:签到|簽到).{0,32}(?:成功|完成|已完成)|(?:成功|完成).{0,32}(?:签到|簽到)|(?:check[\s-]?in|sign[\s-]?in).{0,48}(?:success(?:ful(?:ly)?)?|completed|done)|(?:success(?:ful(?:ly)?)?|completed|done).{0,48}(?:check[\s-]?in|sign[\s-]?in)/i;
 const FAILURE = /(?:签到|簽到).{0,32}(?:失败|失敗)|(?:failed|failure|error).{0,48}(?:check[\s-]?in|sign[\s-]?in)|(?:check[\s-]?in|sign[\s-]?in).{0,48}(?:failed|failure|error)/i;
 const CLOSE_ANNOUNCEMENT = /^(?:×|✕|✖|关闭|關閉|关闭公告|關閉公告|知道了|我知道了|了解|我知道|close|dismiss|got it|acknowledge)$/i;
@@ -17,49 +20,68 @@ const running = new Set();
 
 function rendered(element) {
   if (!element || element.closest('[aria-hidden="true"], [hidden]')) return false;
-  const style = getComputedStyle(element);
-  return style.display !== 'none' && style.visibility !== 'hidden'
-    && Number(style.opacity || 1) !== 0 && element.getClientRects().length > 0;
+  const view = element.ownerDocument.defaultView;
+  if (!view || !element.getClientRects().length) return false;
+  for (let node = element; node; node = node.parentElement) {
+    const style = view.getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) === 0) return false;
+  }
+  return true;
 }
 
 function visible(element) {
   return !!element && !element.disabled && rendered(element);
 }
 
-function pageResultText() {
+function visibleDocuments() {
+  const documents = [];
+  function visit(doc, prefix, depth) {
+    if (depth > 4 || documents.length >= 32) return;
+    documents.push({doc, prefix});
+    const occurrences = new Map();
+    for (const frame of doc.querySelectorAll('iframe')) {
+      // DOM access is deliberately same-origin only. Do not grant permissions,
+      // read URL query tokens, or inject scripts into third-party frames.
+      const identity = frame.id ? `id:${frame.id}` : frame.name ? `name:${frame.name}` : 'iframe';
+      const occurrence = occurrences.get(identity) || 0;
+      occurrences.set(identity, occurrence + 1);
+      if (!rendered(frame)) continue;
+      try {
+        const child = frame.contentDocument;
+        if (child?.body) visit(child, `${prefix}frame:${identity}#${occurrence}/`, depth + 1);
+      } catch (_) { /* Cross-origin/sandboxed frames are left for the user. */ }
+    }
+  }
+  visit(document, '', 0);
+  return documents;
+}
+
+function pageResultText(doc = document) {
   // Disabled controls can be the authoritative "already checked in" state.
   // Read rendered text nodes, including text next to nested icons/spans, rather
   // than only childless, actionable elements. Never read hidden/template text.
-  if (!document.body) return '';
-  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  if (!doc.body) return '';
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
   const parts = [];
   while (walker.nextNode()) {
     const node = walker.currentNode;
     const parent = node.parentElement;
     if (!node.textContent.trim() || !parent || parent.closest('script,style,noscript,template')) continue;
     if (!rendered(parent)) continue;
-    let hidden = false;
-    for (let ancestor = parent.parentElement; ancestor; ancestor = ancestor.parentElement) {
-      const style = getComputedStyle(ancestor);
-      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) === 0) {
-        hidden = true;
-        break;
-      }
-    }
-    if (!hidden) parts.push(node.textContent.trim());
+    parts.push(node.textContent.trim());
   }
   return parts.join('\n');
 }
 
-function activeAnnouncement() {
-  const dialogs = [...document.querySelectorAll(
+function activeAnnouncement(doc = document) {
+  const dialogs = [...doc.querySelectorAll(
     '[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog[open], '
       + '.ant-modal, .el-dialog, .modal.show, [class*="modal" i], [class*="dialog" i], '
       + '[class*="popup" i], [class*="announcement" i], [class*="notice" i]'
   )].filter(element => {
     if (!visible(element)) return false;
     if (element.matches('[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog[open]')) return true;
-    const style = getComputedStyle(element);
+    const style = doc.defaultView.getComputedStyle(element);
     const zIndex = Number.parseInt(style.zIndex, 10);
     return ['fixed', 'absolute'].includes(style.position) && Number.isFinite(zIndex) && zIndex > 0;
   });
@@ -80,8 +102,8 @@ function dismissAnnouncement(dialog) {
   return true;
 }
 
-function checkinCandidates() {
-  const buttons = [...document.querySelectorAll('button,a,[role=button],input[type="button"],input[type="submit"]')]
+function checkinCandidates(doc = document, prefix = '') {
+  const buttons = [...doc.querySelectorAll('button,a,[role=button],input[type="button"],input[type="submit"]')]
     .filter(el => {
       if (!visible(el)) return false;
       const label = [el.innerText, el.textContent, el.value, el.getAttribute('aria-label'), el.getAttribute('title')]
@@ -97,22 +119,30 @@ function checkinCandidates() {
       : el.getAttribute('href') ? `href:${el.getAttribute('href')}` : `label:${label}`;
     const occurrence = occurrences.get(identity) || 0;
     occurrences.set(identity, occurrence + 1);
-    return {el, key: `${identity}#${occurrence}`};
+    return {el, key: `${prefix}${identity}#${occurrence}`};
   });
 }
 
-function humanChallenge() {
-  const widgets = [...document.querySelectorAll(
+function completedCheckinControl(doc) {
+  // Context matters: a calendar legend or old history is not a daily action.
+  return [...doc.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"]')]
+    .some(el => rendered(el) && [el.innerText, el.textContent, el.value,
+      el.getAttribute('aria-label'), el.getAttribute('title')]
+      .some(label => DONE_CONTROL.test(String(label || '').trim().replace(/\s+/g, ' ').replace(/^[✓✔✅]\s*/, ''))));
+}
+
+function humanChallenge(doc = document) {
+  const widgets = [...doc.querySelectorAll(
     'iframe[src*="challenges.cloudflare.com"], iframe[title*="captcha" i], iframe[src*="captcha" i], '
       + '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], [class*="captcha" i], [id*="captcha" i]'
   )].filter(visible);
-  const dialogs = [...document.querySelectorAll('[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog[open], [class*="modal" i], [class*="dialog" i]')]
+  const dialogs = [...doc.querySelectorAll('[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog[open], [class*="modal" i], [class*="dialog" i]')]
     .filter(visible);
   const textDialog = dialogs.find(el => CAPTCHA_TEXT.test(el.innerText || el.textContent || ''));
   let root = textDialog || widgets.map(el => el.closest('[aria-modal="true"], [role="dialog"], [role="alertdialog"], dialog, section, form, [class*="modal" i], [class*="captcha" i]') || el)[0] || null;
   const text = (root?.innerText || root?.textContent || '').trim();
   const hasWidget = widgets.length > 0;
-  if (!root && CAPTCHA_TEXT.test(document.body?.innerText || '')) root = document.body;
+  if (!root && CAPTCHA_TEXT.test(doc.body?.innerText || '')) root = doc.body;
   const active = (hasWidget || (root && CAPTCHA_TEXT.test(text))) && !CAPTCHA_PASS.test(text);
   return active ? {root, text} : null;
 }
@@ -129,11 +159,11 @@ function challengeAction(challenge, clickedButtons) {
 }
 
 chrome.runtime.onMessage.addListener(message => {
-  if (message?.type === 'AI_SWITCH_CHECKIN') checkin(message.id, message.clickedButtons || []);
+  if (message?.type === 'AI_SWITCH_CHECKIN') checkin(message.id, message.clickedButtons || [], !!message.manualChallenge);
   if (message?.type === 'AI_SWITCH_STOP') stopped.add(message.id);
 });
 
-async function checkin(id, clickedBefore = []) {
+async function checkin(id, clickedBefore = [], manualChallenge = false) {
   if (running.has(id)) return;
   running.add(id);
   const clickedButtons = new Set(clickedBefore);
@@ -143,17 +173,18 @@ async function checkin(id, clickedBefore = []) {
   let lastWaitingReport = 0;
   let lastVerifyHeartbeat = 0;
   let lastAnnouncementReport = 0;
-  const initialText = (document.body?.innerText || '').trim();
+  const initialText = visibleDocuments().map(({doc}) => pageResultText(doc)).join('\n');
   const settleUntil = Date.now() + 5000;
   let deadline = Date.now() + 600_000;
   while (Date.now() < deadline) {
     if (stopped.has(id)) return report(id, 'cancelled', 'cancelled', hasClicked());
-    const visibleText = pageResultText();
-    const challenge = humanChallenge();
+    const contexts = visibleDocuments();
+    const visibleText = contexts.map(({doc}) => pageResultText(doc)).join('\n');
+    const challenge = contexts.map(({doc}) => humanChallenge(doc)).find(Boolean);
     if (challenge) {
       lastAttention = 'needs_captcha';
       deadline = Date.now() + 600_000;
-      const action = challengeAction(challenge, clickedButtons);
+      const action = manualChallenge ? null : challengeAction(challenge, clickedButtons);
       if (action) {
         const armed = await chrome.runtime.sendMessage({type: 'AI_SWITCH_CLICKED', id, candidateKey: action.key});
         if (!armed?.ok) return finish(id, 'failed', 'click_latch_failed', hasClicked());
@@ -184,10 +215,10 @@ async function checkin(id, clickedBefore = []) {
     if (FAILURE.test(visibleText)) return finish(id, 'failed', 'site_rejected', hasClicked());
     // Some check-in pages keep the claim button visible after today's quota is
     // used. A clear already-checked-in message must win before button clicks.
-    if (DONE.test(visibleText) || DONE_LABEL.test(visibleText)) {
+    if (DONE.test(visibleText) || DONE_LABEL.test(visibleText) || contexts.some(({doc}) => completedCheckinControl(doc))) {
       return finish(id, hasClicked() ? 'success' : 'done', 'verified_today', hasClicked());
     }
-    const candidates = checkinCandidates();
+    const candidates = contexts.flatMap(({doc, prefix}) => checkinCandidates(doc, prefix));
     const next = candidates.find(candidate => !clickedButtons.has(candidate.key));
     if (!next && hasClicked() && SUCCESS.test(visibleText) && (clickedBefore.length > 0 || visibleText !== initialText)) {
       return finish(id, 'success', 'verified_message', true);
@@ -197,7 +228,7 @@ async function checkin(id, clickedBefore = []) {
       lastVerifyHeartbeat = Date.now();
     }
     {
-      const announcement = activeAnnouncement();
+      const announcement = contexts.map(({doc}) => activeAnnouncement(doc)).find(Boolean);
       if (announcement) {
         deadline = Date.now() + 600_000;
         if (dismissAnnouncement(announcement)) {
@@ -214,7 +245,7 @@ async function checkin(id, clickedBefore = []) {
         lastAttention = 'announcement';
       } else {
         lastAttention = '';
-      const needsLogin = [...document.querySelectorAll('input[type=password]')].some(el => el.offsetParent !== null);
+      const needsLogin = contexts.some(({doc}) => [...doc.querySelectorAll('input[type=password]')].some(rendered));
         if (needsLogin) {
           const status = 'needs_login';
           if (status !== lastAttention || Date.now() - lastHeartbeat > 5000) {

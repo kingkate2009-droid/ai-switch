@@ -1,5 +1,6 @@
 """Local scheduling from observed usage and saved evaluation results only."""
 import math
+import re
 import json
 import logging
 import time
@@ -11,8 +12,33 @@ from core.pricing import get_model_price
 from core.quality_benchmarks import select_cases, suite_id
 
 
+def rank_intent(members, body):
+    """Stable preference, never an authorization rule. Inspect only the last user turn."""
+    messages = body.get('messages')
+    content = next((m.get('content') for m in reversed(messages)
+                    if isinstance(m, dict) and m.get('role') == 'user'), '') if isinstance(messages, list) else ''
+    text = content[:8192].lower() if isinstance(content, str) else ''
+    intent = 'general'
+    for kind, pattern in (
+        ('translate', r'翻译|翻譯|译成|譯成|\btranslate\b'),
+        ('summary', r'总结|總結|概括|摘要|\bsummari[zs]e\b|\bsummary\b'),
+        ('code', r'```|代码|代碼|编程|程式碼|\b(code|debug|refactor|python|javascript|sql)\b'),
+    ):
+        if re.search(pattern, text):
+            intent = kind
+            break
+    ordered = sorted(members, key=lambda m: m.get('intent', 'general') != intent)
+    first = ordered[0]
+    return ordered, dict(intent=intent, reason='intentMatch' if first.get('intent', 'general') == intent else 'intentDefault',
+                         first={k: first[k] for k in ('vendor_id', 'key_id', 'model')})
+
+
 def member_options(row):
     options = {}
+    if 'intent' in row:
+        if row['intent'] not in ('general', 'code', 'summary', 'translate'):
+            raise ValueError('Invalid member intent')
+        options['intent'] = row['intent']
     if 'video_cancel' in row:
         if type(row['video_cancel']) is not bool:
             raise ValueError('video_cancel must be a boolean')
@@ -100,8 +126,8 @@ def rank_policy(group, members, stream, history, turn):
                     except (LookupError, ValueError, TypeError, OverflowError, OSError):
                         continue
         else:
-            suite = suite_id('quick', 1)
-            total = len(select_cases('quick'))
+            suite = suite_id('standard', 1)
+            total = len(select_cases('standard'))
             for m in members:
                 records = m['key'].get('quality_scores') or {}
                 r = records.get(m['model']) if isinstance(records, dict) else None

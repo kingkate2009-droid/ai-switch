@@ -91,6 +91,140 @@ def test_image_generation_and_auth(vendor, monkeypatch):
     assert closed == ['response', 'session']
 
 
+@pytest.mark.parametrize(('mode', 'model', 'ep'), [
+    ('image', 'gpt-image-1', 'openai_images'), ('video', 'sora-2', 'openai_videos'),
+])
+def test_unprobed_media_inventory_is_selectable_without_paid_health_check(vendor, monkeypatch, mode, model, ep):
+    key = vendor['keys'][0]
+    key['model_health'] = {}
+    key['endpoint_capabilities'] = {}
+    key['fetch_models'] = False
+    key['model_aliases'] = {model: 'My media model'}
+    original = copy.deepcopy(vendor)
+    client = app.test_client()
+    rows = client.get('/api/chat/targets?mode=' + mode).json['targets']
+    selected = next(t for t in rows if t['key_id'] == '1')['models']
+    assert [m['id'] for m in selected] == [model]
+    assert selected[0]['name'] == 'My media model'
+    assert selected[0]['configured_only'] == [ep]
+    assert selected[0]['capabilities']['evidence']['status'] != 'verified'
+    assert all(t['key_id'] != '1' for t in chat.targets('text'))
+    calls, _ = mock_session(monkeypatch, [{'data': [{'url': 'https://example.invalid/asset'}]}])
+    result = client.post('/api/chat/stream', json=body(mode, model, ep)).get_data(as_text=True)
+    assert 'event: media' in result and 'event: done' in result
+    assert len(calls) == 1 and calls[0][0] == 'POST'
+    assert calls[0][2]['json']['model'] == model
+    assert vendor == original  # Do not invent health evidence or change inventory.
+
+
+@pytest.mark.parametrize('exclusion', ['key_disabled', 'key_archived', 'vendor_archived',
+    'no_credential', 'model_disabled', 'model_failed', 'endpoint_failed', 'manual_excluded'])
+def test_media_inventory_send_cannot_bypass_exclusions(vendor, exclusion):
+    key = vendor['keys'][0]
+    key['model_health'] = {}
+    key['endpoint_capabilities'] = {}
+    if exclusion == 'key_disabled': key['enabled'] = False
+    if exclusion == 'key_archived': key['archived'] = True
+    if exclusion == 'vendor_archived': vendor['archived'] = True
+    if exclusion == 'no_credential': key['api_key'] = ''
+    if exclusion == 'model_disabled': key['disabled_models'] = ['gpt-image-1']
+    if exclusion == 'model_failed': key['model_health'] = {'gpt-image-1': {'healthy': False}}
+    if exclusion == 'endpoint_failed': key['endpoint_capabilities'] = {'gpt-image-1': {'checks': {'openai_images': {'healthy': False}}}}
+    if exclusion == 'manual_excluded': key['endpoint_capabilities'] = {'gpt-image-1': {'mode': 'manual', 'selected': []}}
+    assert chat.chat_endpoints(key, 'gpt-image-1', 'image', vendor) == []
+    assert all(t['key_id'] != '1' for t in chat.targets('image'))
+    assert app.test_client().post('/api/chat/stream', json=body()).status_code == 400
+
+
+def test_media_endpoint_evidence_does_not_need_separate_model_health(vendor):
+    key = vendor['keys'][0]
+    key['model_health'] = {}
+    row = chat.targets('image')[0]['models'][0]
+    assert row['endpoints'] == ['openai_images'] and row['configured_only'] == []
+    assert chat.prepare(body())[3] == 'openai_images'
+
+
+def test_media_metadata_and_manual_endpoint_selection(vendor):
+    key = vendor['keys'][0]
+    key['models'] = [{'id': 'custom-art', 'output_modalities': ['image']}]
+    key['model_health'] = {}; key['endpoint_capabilities'] = {}
+    assert chat.targets('image')[0]['models'][0]['id'] == 'custom-art'
+    key['endpoint_capabilities']['custom-art'] = {'mode': 'manual', 'selected': ['openai_images']}
+    assert chat.chat_endpoints(key, 'custom-art', 'image', vendor) == ['openai_images']
+    key['models'] = [{'id': 'gpt-image-1', 'output_modalities': ['text']}]
+    assert all(t['key_id'] != '1' for t in chat.targets('image'))
+
+
+def test_free_ai_native_image_contract_and_url_normalization(vendor, monkeypatch):
+    vendor['api_url'] = 'https://api.free.ai/v1'
+    key = vendor['keys'][0]; key['model_health'] = {}; key['endpoint_capabilities'] = {}
+    vendor['headers'] = {'X-Custom': 'retained', 'Authorization': 'not-the-selected-key'}
+    req = body(); req['size'] = '1792x1024'
+    calls, _ = mock_session(monkeypatch, [{'image_url': 'https://example.invalid/image.png'}])
+    result = app.test_client().post('/api/chat/stream', json=req).get_data(as_text=True)
+    assert 'event: media' in result and 'event: done' in result
+    assert len(calls) == 1 and calls[0][1] == 'https://api.free.ai/v1/image/generate/'
+    assert calls[0][2]['json'] == {'model': 'gpt-image-1', 'prompt': 'describe this', 'aspect_ratio': '16:9'}
+    assert calls[0][2]['headers']['X-Custom'] == 'retained'
+    assert calls[0][2]['headers']['Authorization'] == 'Bearer secret-one'
+    vendor['api_url'] = 'https://api.free.ai.example.invalid/v1'
+    assert chat.prepare(body())[0] == 'https://api.free.ai.example.invalid/v1/images/generations'
+
+
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_free_ai_native_video_contract_and_bound_status(vendor, monkeypatch, asynchronous):
+    vendor['api_url'] = 'https://api.free.ai/v1'
+    result = {'video_url': 'https://example.invalid/clip.mp4'}
+    replies = [{'job_id': 'free-job', 'status': 'queued'}, result] if asynchronous else [result]
+    calls, _ = mock_session(monkeypatch, replies)
+    stream = ''.join(chat_media.stream_media(chat.prepare(body('video', 'sora-2', 'openai_videos'))))
+    assert 'event: done' in stream and 'clip.mp4' in stream
+    assert calls[0][1] == 'https://api.free.ai/v1/video/generate/'
+    if asynchronous:
+        assert calls[1][1] == 'https://api.free.ai/v1/status/free-job/'
+        frame = next(f for f in stream.split('\n\n') if f.startswith('event: progress'))
+        token = json.loads(frame.split('data: ')[1])['task_ref']
+        ref = chat_media.chat_video_refs.lookup(token)
+        assert ref['adapter'] == 'free_ai' and ref['task_url'].endswith('/v1/status/free-job/')
+        assert ref['url'] == ref['task_url']
+    assert len([c for c in calls if c[0] == 'POST']) == 1
+    req = body('video', 'sora-2', 'openai_videos'); req['seconds'] = '4'
+    with pytest.raises(ValueError, match='default'):
+        chat.prepare(req)
+
+
+def test_free_ai_task_identity_and_missing_output_fail_closed(vendor, monkeypatch):
+    from core import video_adapters
+    with pytest.raises(ValueError, match='ID mismatch'):
+        video_adapters.normalize({'job_id': 'different', 'video_url': 'https://example.invalid/x'}, 'free_ai', 'original')
+    vendor['api_url'] = 'https://api.free.ai/v1'
+    calls, _ = mock_session(monkeypatch, [{'job_id': 'free-job', 'status': 'completed'}])
+    stream = ''.join(chat_media.stream_media(chat.prepare(body('video', 'sora-2', 'openai_videos'))))
+    assert 'event: error' in stream and 'event: done' not in stream
+    assert len(calls) == 1
+
+
+def test_unknown_video_state_stops_polling_but_preserves_original_task(vendor, monkeypatch):
+    vendor['api_url'] = 'https://api.free.ai/v1'
+    calls, _ = mock_session(monkeypatch, [{'job_id': 'free-job', 'status': 'queued'}, {'status': 'unknown'}])
+    stream = ''.join(chat_media.stream_media(chat.prepare(body('video', 'sora-2', 'openai_videos'))))
+    assert 'event: error' in stream and 'event: done' not in stream
+    assert 'query the original task' in stream
+    assert [c[0] for c in calls] == ['POST', 'GET']
+    frame = next(f for f in stream.split('\n\n') if f.startswith('event: progress'))
+    token = json.loads(frame.split('data: ')[1])['task_ref']
+    assert chat_media.chat_video_refs.lookup(token)['task_id'] == 'free-job'
+
+
+@pytest.mark.parametrize(('model', 'expected'), [
+    ('thinkingmachines/inkling-2-mini', 'chat'), ('inkling', 'chat'),
+    ('kling-3.0', 'video'), ('provider/kling-v1', 'video'),
+])
+def test_video_name_classification_does_not_match_inkling(model, expected):
+    from core.endpoints import model_modality
+    assert model_modality(model) == expected
+
+
 def test_video_task_polling_and_signed_content(vendor, monkeypatch):
     calls, closed = mock_session(monkeypatch, [{'id': 'vid-1', 'status': 'queued'}, {'id': 'vid-1', 'status': 'in_progress', 'progress': 50}, {'id': 'vid-1', 'status': 'completed'}])
     result = app.test_client().post('/api/chat/stream', json=body('video', 'sora-2', 'openai_videos')).get_data(as_text=True)

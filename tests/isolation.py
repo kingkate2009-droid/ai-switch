@@ -11,14 +11,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 HOME = tempfile.mkdtemp(prefix="aiswitch-tests-")
-os.environ.update(HOME=HOME, USERPROFILE=HOME, AI_SWITCH_NO_SCHEDULER="1",
+os.environ.update(HOME=HOME, USERPROFILE=HOME, AI_SWITCH_NO_SCHEDULER="1", AI_SWITCH_NO_TASK_SCHEDULER="1",
                   AI_SWITCH_OPEN_BROWSER="0", AI_SWITCH_NO_BROWSER="1",
                   NO_PROXY="*", no_proxy="*")
-for name in ("CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA"):
+for name in ("CODEX_HOME", "DSH_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA"):
     os.environ[name] = str(Path(HOME) / name.lower())
+for name in ('DSH_PROFILE', 'CODEWHALE_CONFIG_PATH', 'DEEPSEEK_CONFIG_PATH'):
+    os.environ.pop(name, None)
 for name in list(os.environ):
     if name.startswith("AI_SWITCH_") and name not in (
-        "AI_SWITCH_NO_SCHEDULER", "AI_SWITCH_OPEN_BROWSER", "AI_SWITCH_NO_BROWSER"
+        "AI_SWITCH_NO_SCHEDULER", "AI_SWITCH_NO_TASK_SCHEDULER", "AI_SWITCH_OPEN_BROWSER", "AI_SWITCH_NO_BROWSER"
     ) or name.lower() in ("http_proxy", "https_proxy", "all_proxy"):
         os.environ.pop(name, None)
 # Codex fixtures use ~/.codex, matching the normal default.

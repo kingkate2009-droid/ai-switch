@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer
 import os
 import subprocess
 from pathlib import Path
@@ -35,12 +36,45 @@ class HermesAdapter(BackendAdapter):
                     env[k.strip()] = v.strip().strip("\"'")
         return env
 
-    def _save_env(self, env: dict) -> None:
-        self._env_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._env_path, "w") as f:
-            for k, v in env.items():
-                f.write(f'{k}="{v}"\n')
-        os.chmod(self._env_path, 0o600)
+    def _apply_slots(self, desired, *, remove_stale=False):
+        # Each owned assignment carries an adjacent checksum. A manual edit
+        # breaks ownership, even if the variable name is still the same.
+        import hashlib
+        import re
+        path = self._env_path
+        original = path.read_text(encoding='utf-8') if path.exists() else ''
+        lines = original.splitlines(keepends=True)
+        marker = '# ai-switch-managed: '
+        def stamp(line):
+            return marker + hashlib.sha256(line.rstrip('\r\n').encode()).hexdigest()
+        kept, manual = [], set()
+        for i, line in enumerate(lines):
+            if line.startswith(marker):
+                if i + 1 < len(lines) and line.strip() == stamp(lines[i+1]):
+                    continue
+            match = re.match(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_-]*)\s*=', line)
+            if match:
+                slot = match[1]
+                if i and lines[i-1].strip() == stamp(line):
+                    if remove_stale or slot in desired:
+                        continue
+                    kept.append(lines[i-1])
+                else:
+                    manual.add(slot)
+            kept.append(line)
+        text = ''.join(kept)
+        for slot, value in sorted(desired.items()):
+            if not value or slot in manual or not re.fullmatch('[A-Za-z_][A-Za-z0-9_-]*', slot):
+                continue
+            if '\n' in value or '\r' in value:
+                raise ValueError('Invalid multiline environment value')
+            line = f'{slot}="{value}"\n'
+            if text and not text.endswith('\n'):
+                text += '\n'
+            text += stamp(line) + '\n' + line
+        if text != original:
+            with atomic_writer(path) as f:
+                f.write(text)
 
     def _load_config(self) -> dict:
         if self._config_path.exists() and yaml:
@@ -52,7 +86,6 @@ class HermesAdapter(BackendAdapter):
         if not key.get("api_key") or not key.get("enabled", True):
             return
         prov = vendor.get("provider", "").lower()
-        env = self._load_env()
 
         # Map provider to hermes env var
         env_map = {
@@ -65,12 +98,10 @@ class HermesAdapter(BackendAdapter):
             "github": "GITHUB_TOKEN",
         }
         env_key = env_map.get(prov, f"{prov.upper()}_API_KEY")
-        env[env_key] = key["api_key"]
-        self._save_env(env)
+        self._apply_slots({env_key: key["api_key"]})
 
     def on_key_removed(self, vendor: dict, key: dict) -> None:
         prov = vendor.get("provider", "").lower()
-        env = self._load_env()
         env_map = {
             "openai": "OPENAI_API_KEY",
             "anthropic": "ANTHROPIC_API_KEY",
@@ -81,14 +112,12 @@ class HermesAdapter(BackendAdapter):
             "github": "GITHUB_TOKEN",
         }
         env_key = env_map.get(prov, f"{prov.upper()}_API_KEY")
-        env.pop(env_key, None)
-        self._save_env(env)
+        self._apply_slots({env_key: None})
 
     def reconcile(self) -> None:
         from core.gateway_sync import reconcile as reconcile_gateway
         if reconcile_gateway(self):
             return
-        env = self._load_env()
         env_map = {
             "openai": "OPENAI_API_KEY",
             "anthropic": "ANTHROPIC_API_KEY",
@@ -105,21 +134,12 @@ class HermesAdapter(BackendAdapter):
             slot = env_map.get(prov, f"{prov.upper()}_API_KEY")
             slot_providers.setdefault(slot, set()).add(prov)
 
-        managed = set(slot_providers)
+        desired = {}
         for slot, providers in slot_providers.items():
             selected = self.pick_syncable_key(providers=providers, match_endpoint=False)
-            if selected:
-                if selected[1].get("models") and not self.models_for_sync(selected[0], selected[1]):
-                    env.pop(slot, None)
-                    continue
-                env[slot] = selected[1]["api_key"]
-            else:
-                env.pop(slot, None)
-        # Remove stale managed slots while preserving unrelated user variables.
-        for slot in set(env_map.values()) | managed:
-            if slot not in slot_providers:
-                env.pop(slot, None)
-        self._save_env(env)
+            if selected and (not selected[1].get('models') or self.models_for_sync(*selected)):
+                desired[slot] = selected[1]['api_key']
+        self._apply_slots(desired, remove_stale=True)
 
     def sync_from_backend(self) -> list[dict]:
         env = self._load_env()

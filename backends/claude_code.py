@@ -1,3 +1,4 @@
+from backends._config_io import atomic_writer, read_config
 import json
 import os
 import subprocess
@@ -16,14 +17,11 @@ class ClaudeCodeAdapter(BackendAdapter):
         return Path.home() / ".claude" / "settings.json"
 
     def _load_settings(self) -> dict:
-        if self._settings_path.exists():
-            with open(self._settings_path) as f:
-                return json.load(f)
-        return {}
+        return read_config(self._settings_path)
 
     def _save_settings(self, data: dict) -> None:
         self._settings_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._settings_path, "w") as f:
+        with atomic_writer(self._settings_path, validate=True) as f:
             json.dump(data, f, indent=2)
 
     def _find_anthropic_keys(self) -> list[tuple[str, str, str]]:
@@ -34,7 +32,7 @@ class ClaudeCodeAdapter(BackendAdapter):
             if self._is_anthropic_vendor(v):
                 for k in v.get("keys", []):
                     if k.get("enabled", True) and k.get("api_key"):
-                        results.append((v["provider"], k["name"], k["api_key"]))
+                        results.append((v.get("provider") or "anthropic", k.get("name") or "", k["api_key"]))
         return results
 
     def on_key_added(self, vendor: dict, key: dict) -> None:

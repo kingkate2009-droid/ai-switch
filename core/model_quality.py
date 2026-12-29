@@ -1,15 +1,20 @@
 """Versioned diagnostic evaluation with per-sample evidence."""
 from __future__ import annotations
 
+import hashlib
 import re
 import json
 import time
 import math
+import threading
+from collections import Counter, defaultdict
+from contextvars import ContextVar
+from core import model_guard, quality_regression
 import requests
 from urllib3.exceptions import ReadTimeoutError
 from datetime import datetime, timezone
 
-from core.data import get_vendor, get_vendors, list_model_ids, update_model_quality_score, vendor_headers
+from core.data import _DATA_LOCK, get_vendor, get_vendors, list_model_ids, update_model_quality_score, vendor_headers
 from core.endpoints import effective_model_endpoints, model_is_verified_usable
 from core.pricing import get_model_price
 from core.providers import (
@@ -30,22 +35,57 @@ from core.quality_benchmarks import BENCHMARK_VERSION, CATEGORIES, benchmark_cat
 MAX_OUTPUT_TOKENS = 1024
 QUALITY_REQUEST_TIMEOUT_SECONDS = 60
 QUALITY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_quality_inspector = ContextVar('quality_inspector', default=None)
+_eval_lock = threading.Lock()
+_active_evaluations = set()
+_QUALITY_ENDPOINTS = ('anthropic_messages', 'openai_chat', 'openai_responses')
 
 
-def _read_quality_response(response, deadline):
+def quality_endpoint(vendor, key, model_id):
+    endpoints = effective_model_endpoints(vendor, key, model_id, verified_only=True)
+    return next((item for item in _QUALITY_ENDPOINTS if item in endpoints), '')
+
+
+def quality_request_settings(endpoint):
+    return {"max_output_tokens": MAX_OUTPUT_TOKENS, "temperature": None if endpoint == "openai_responses" else 0,
+            "timeout_seconds": QUALITY_REQUEST_TIMEOUT_SECONDS, "max_response_bytes": QUALITY_MAX_RESPONSE_BYTES,
+            "stream": False}
+
+
+def quality_comparison_endpoint(vendor, key, model_id, saved_endpoint):
+    # Loss of availability alone doesn't supersede a quality cohort. Actual
+    # protocol edits rotate the snapshot even if no live probe is available.
+    available_key = dict(key, enabled=True, disabled_models=[])
+    return quality_endpoint(vendor, available_key, model_id) or saved_endpoint
+
+
+def saved_quality_report(vendor, key, model_id, record):
+    if not quality_regression.has_state(record):
+        return quality_regression.current_report(record, None, '', {})
+    endpoint = quality_comparison_endpoint(vendor, key, model_id, record.get('endpoint'))
+    marker = quality_regression.route_marker(quality_regression.evaluation_snapshot(vendor, key, model_id))
+    return quality_regression.current_report(record, marker, endpoint, quality_request_settings(endpoint))
+
+
+def _read_quality_response(response, deadline, *, trace=None, started=None):
     """Bound the body even if a gateway keeps trickling bytes forever."""
     chunks = bytearray()
     try:
         # A large chunk can wait forever on a trickling upstream. Small chunks
         # let us check the total deadline independently of the read-idle timeout.
         for chunk in response.iter_content(chunk_size=1):
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if chunk and not chunks and trace is not None:
+                trace.update(first_body_ms=int((now - started) * 1000), phase='reading_body')
+            if now >= deadline:
                 raise QualityRequestError('timeout')
             chunks.extend(chunk)
             if len(chunks) > QUALITY_MAX_RESPONSE_BYTES:
                 raise QualityRequestError('response_too_large')
         response._content = bytes(chunks)
         response._content_consumed = True
+        if trace is not None:
+            trace['phase'] = 'body_complete'
         return response
     except requests.ConnectionError as exc:
         # requests.iter_content wraps urllib3 body read timeouts in ConnectionError.
@@ -58,10 +98,11 @@ def _read_quality_response(response, deadline):
 
 
 class QualityRequestError(RuntimeError):
-    def __init__(self, kind, status=None, attempts=1):
+    def __init__(self, kind, status=None, attempts=1, *, request_trace=None):
         self.kind = kind
         self.status = status
-        self.attempts = attempts
+        self.request_trace = request_trace
+        self.attempts = len(request_trace) if request_trace is not None else attempts
         # Never persist an upstream error body: it may echo auth headers.
         super().__init__(kind + (f" (HTTP {status})" if status else ""))
 
@@ -89,11 +130,17 @@ def _extract_text(data: dict, endpoint: str) -> str:
     return "".join(parts)
 
 
+def _request_id_tags(headers) -> dict:
+    # The upstream controls these values and may echo credentials, even on errors.
+    return {name: 'sha256:' + hashlib.sha256(str(headers[name]).encode()).hexdigest()[:16]
+            for name in ('x-request-id', 'request-id') if headers.get(name)}
+
+
 def _response_fingerprint(data: dict, headers) -> dict:
     """Collect provider-returned diagnostics; none of these authenticate the model."""
-    header_names = ("server", "via", "x-request-id", "request-id", "x-provider",
+    header_names = ("server", "via", "x-provider",
                     "x-gateway", "x-served-by", "anthropic-version")
-    selected_headers = {}
+    selected_headers = _request_id_tags(headers)
     for name in header_names:
         value = headers.get(name)
         if value:
@@ -135,26 +182,37 @@ def _request_text(endpoint: str, api_url: str, api_key: str, model: str, prompt:
         }
 
     started = time.monotonic()
-    attempts = 0
+    deadline = started + QUALITY_REQUEST_TIMEOUT_SECONDS
+    request_trace = []
+
     def send():
-        nonlocal attempts
-        attempts += 1
+        if inspector := _quality_inspector.get():
+            inspector.check()
+        attempt_started = time.monotonic()
+        remaining = deadline - attempt_started
+        if remaining <= 0:
+            raise QualityRequestError('timeout', request_trace=request_trace)
+        trace = {'started_at': datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
+                 'phase': 'waiting_headers'}
+        request_trace.append(trace)
         try:
-            remaining = QUALITY_REQUEST_TIMEOUT_SECONDS - (time.monotonic() - started)
-            if remaining <= 0:
-                raise QualityRequestError('timeout', attempts=attempts)
             response = _new_session().post(url, headers=headers, json=payload,
                                            timeout=remaining, stream=True)
-            return _read_quality_response(response, started + QUALITY_REQUEST_TIMEOUT_SECONDS)
+            trace.update(headers_ms=int((time.monotonic() - attempt_started) * 1000),
+                         http_status=response.status_code, phase='waiting_body')
+            tags = _request_id_tags(getattr(response, 'headers', {}) or {})
+            if tags:
+                trace['request_ids'] = tags
+            return _read_quality_response(response, deadline, trace=trace, started=attempt_started)
         except QualityRequestError as exc:
-            exc.attempts = attempts
-            raise
+            raise QualityRequestError(exc.kind, request_trace=request_trace) from exc
         except requests.RequestException as exc:
             kind = "timeout" if isinstance(exc, requests.Timeout) else "transport_error"
-            raise QualityRequestError(kind, attempts=attempts) from exc
+            raise QualityRequestError(kind, request_trace=request_trace) from exc
+        finally:
+            trace['elapsed_ms'] = int((time.monotonic() - attempt_started) * 1000)
 
     response = send()
-    latency_ms = int((time.monotonic() - started) * 1000)
     if response.status_code != 200 and _requires_agentic_request(response.text):
         if endpoint == "anthropic_messages":
             payload["tools"] = [{
@@ -177,31 +235,38 @@ def _request_text(endpoint: str, api_url: str, api_key: str, model: str, prompt:
                                  "description": "Get current status",
                                  "parameters": {"type": "object", "properties": {}}}]
         response = send()
-        latency_ms = int((time.monotonic() - started) * 1000)
+    latency_ms = int((time.monotonic() - started) * 1000)
     if response.status_code != 200:
         kind = "rate_limited" if response.status_code == 429 else "http_error"
-        raise QualityRequestError(kind, response.status_code, attempts)
+        raise QualityRequestError(kind, response.status_code, request_trace=request_trace)
     try:
         data = response.json()
     except Exception as exc:
-        raise QualityRequestError("invalid_response_json", attempts=attempts) from exc
+        raise QualityRequestError("invalid_response_json", request_trace=request_trace) from exc
     if not isinstance(data, dict):
-        raise QualityRequestError("invalid_response_shape", attempts=attempts)
-    if data.get("error"):
-        raise QualityRequestError("upstream_error", attempts=attempts)
-    if endpoint == "openai_responses" and data.get("status") in ("failed", "cancelled"):
-        raise QualityRequestError("upstream_error", attempts=attempts)
+        raise QualityRequestError("invalid_response_shape", request_trace=request_trace)
+    if data.get("error") or (endpoint == "openai_responses" and data.get("status") in ("failed", "cancelled")):
+        raise QualityRequestError("upstream_error", request_trace=request_trace)
+    if inspector := _quality_inspector.get():
+        try:
+            inspector.inspect(data)
+            inspector.finish()
+        except model_guard.Blocked as exc:
+            raise QualityRequestError(exc.code, request_trace=request_trace) from None
     if ((endpoint == "openai_chat" and not (isinstance(data.get("choices"), list) and data["choices"]
             and isinstance(data["choices"][0], dict) and isinstance(data["choices"][0].get("message"), dict)))
             or (endpoint == "anthropic_messages" and not isinstance(data.get("content"), list))
             or (endpoint == "openai_responses" and not (isinstance(data.get("output"), list)
                                                        or isinstance(data.get("output_text"), str)))):
-        raise QualityRequestError("invalid_response_shape", attempts=attempts)
+        raise QualityRequestError("invalid_response_shape", request_trace=request_trace)
     finish = str(data.get("stop_reason") or "")
     if endpoint == "openai_chat":
         finish = str((data.get("choices") or [{}])[0].get("finish_reason") or "")
     elif endpoint == "openai_responses" and data.get("status") == "incomplete":
-        finish = str((data.get("incomplete_details") or {}).get("reason") or "incomplete")
+        details = data.get("incomplete_details") or {}
+        if not isinstance(details, dict):
+            raise QualityRequestError("invalid_response_shape", request_trace=request_trace)
+        finish = str(details.get("reason") or "incomplete")
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
     def token_count(*names):
         for name in names:
@@ -212,14 +277,15 @@ def _request_text(endpoint: str, api_url: str, api_key: str, model: str, prompt:
     incomplete = endpoint == "openai_responses" and data.get("status") == "incomplete"
     return {
         "text": _extract_text(data, endpoint).strip(),
-        "response_model": str(data.get("model") or ""),
+        "response_model": data.get('model') if isinstance(data.get('model'), str) else '',
         "fingerprint": _response_fingerprint(data, getattr(response, "headers", {}) or {}),
         "latency_ms": latency_ms,
         "finish_reason": finish,
         "truncated": incomplete or finish in ("length", "max_tokens", "max_output_tokens", "incomplete"),
         "input_tokens": token_count("input_tokens", "prompt_tokens"),
         "output_tokens": token_count("output_tokens", "completion_tokens"),
-        "attempts": attempts,
+        "attempts": len(request_trace),
+        "request_trace": request_trace,
     }
 
 
@@ -237,10 +303,12 @@ def quality_options(options=None):
     options = options if options is not None else {}
     if not isinstance(options, dict):
         raise ValueError("Evaluation options must be an object")
-    profile = options.get("profile", "quick")
+    profile = options.get("profile", "standard")
     repeats = options.get("repeats", 1)
-    if profile not in ("quick", "standard", "community"):
-        raise ValueError("profile must be quick, standard or community")
+    if profile not in ("quick", "standard", "community", "center"):
+        raise ValueError("Unknown quality profile")
+    if profile == 'center' or options.get('case_ids') is not None:
+        select_cases(profile, options.get('case_ids'))
     if type(repeats) is not int or repeats not in (1, 2):
         raise ValueError("repeats must be 1 or 2")
     return profile, repeats
@@ -265,33 +333,154 @@ def _wilson(correct, total):
             round(100 * min(1, (center + margin) / denom), 1)]
 
 
-def evaluate_model_quality(vendor_id: str, key_id: str, model_id: str, *, profile="quick", repeats=1,
+def _signal(value):
+    if not isinstance(value, str) or '[redacted]' in value or len(value) > 256:
+        return ''
+    return value.strip()
+
+
+def _samples(record):
+    for row in record.get('results') or []:
+        if not isinstance(row, dict) or row.get('status') not in ('passed', 'failed', 'truncated'):
+            continue
+        fp = row.get('fingerprint') or {}
+        yield row, _signal(row.get('response_model')), _signal(fp.get('system_fingerprint') if isinstance(fp, dict) else '')
+
+
+def _answer_signature(record, row):
+    # Compare only identical test conditions and complete, non-redacted answers.
+    answer = row.get('answer')
+    if (row.get('status') == 'truncated' or row.get('answer_clipped') or not isinstance(answer, str)
+            or not answer.strip() or '[redacted]' in answer or not row.get('id') or not row.get('prompt')
+            or not record.get('suite_id') or not record.get('benchmark_version')):
+        return None
+    key = json.dumps([record['endpoint'], record['suite_id'], record['benchmark_version'], record.get('settings'),
+                      row['id'], row['prompt']], sort_keys=True)
+    return key, hashlib.sha256(answer.strip().encode()).digest()
+
+
+def fingerprint_index(vendors):
+    """Only compare with direct preset endpoints that reported their own requested name."""
+    index = defaultdict(set)
+    answers = defaultdict(lambda: defaultdict(set))
+    for vendor in vendors:
+        if not official_vendor_info(vendor)['official']:
+            continue
+        for key in vendor.get('keys') or []:
+            for mid, record in (key.get('quality_scores') or {}).items():
+                if (not isinstance(record, dict) or not isinstance(record.get('endpoint'), str)
+                        or not record.get('endpoint') or record.get('direct_endpoint') is False):
+                    continue
+                for row, name, fp in _samples(record):
+                    if not _model_identity_matches(mid, name):
+                        continue
+                    if fp:
+                        index[record['endpoint'], fp].add(mid)
+                    if signature := _answer_signature(record, row):
+                        answers[signature[0]][mid].add(signature[1])
+    return index, answers
+
+
+def identity_evidence(model, record, baselines):
+    """Empirical probabilities over comparable observations, never a posterior over hidden weights."""
+    index, answers = baselines
+    votes, returned, fingerprints, references, behavior = Counter(), Counter(), Counter(), Counter(), Counter()
+    conflicts = ambiguous = missing = matches = 0
+    for row, name, fp in _samples(record):
+        if record.get('endpoint') and not record.get('direct_endpoint') and (signature := _answer_signature(record, row)):
+            options = answers.get(signature[0], {})
+            # Shared correct answers cannot distinguish two models. Keep these
+            # weaker observations separate from the provider's metadata.
+            if len(options) >= 2 and any(_model_identity_matches(model, mid) for mid in options):
+                unique = [mid for mid, variants in options.items() if signature[1] in variants]
+                if len(unique) == 1:
+                    behavior[unique[0]] += 1
+        if name:
+            returned[name] += 1
+        if fp:
+            fingerprints[fp] += 1
+        refs = index.get((record.get('endpoint'), fp), ()) if fp else ()
+        if len(refs) > 1:
+            ambiguous += 1
+        reference = next(iter(refs)) if len(refs) == 1 else ''
+        if reference:
+            references[reference] += 1
+        if reference and name and not _model_identity_matches(reference, name):
+            conflicts += 1
+        # A uniquely matched system fingerprint is a stronger *signal* than a
+        # copied request name. Each response contributes at most one vote.
+        candidate = reference or name
+        if not candidate:
+            missing += 1
+            continue
+        if _model_identity_matches(model, candidate):
+            candidate = model
+            matches += 1
+        votes[candidate] += 1
+    n = sum(votes.values())
+    # Version 1 kept a deduplicated set of names only. Neither the size of
+    # that set nor the number of graded answers is a count of model votes.
+    aggregate = record.get('response_models')
+    legacy_names = []
+    if not n and isinstance(aggregate, list):
+        legacy_names = sorted({name for raw in aggregate if (name := _signal(raw))})
+    def distribution(counts):
+        total = sum(counts.values())
+        return [dict(value=name, count=count, percent=round(100 * count / total, 1))
+                for name, count in counts.most_common()]
+    return dict(requested=model, observed=n, missing=missing, total=record.get('total', n + missing),
+                mismatch_percent=round(100 * (n - matches) / n, 1) if n else None,
+                candidates=distribution(votes), reported=distribution(returned), fingerprints=distribution(fingerprints),
+                aggregate_names=legacy_names,
+                aggregate_mismatch=any(not _model_identity_matches(model, name) for name in legacy_names),
+                references=distribution(references), distinct_answers=distribution(behavior),
+                conflicting_samples=conflicts, ambiguous_samples=ambiguous,
+                method='observed_signal_frequency_v1', verified_identity=False)
+
+
+def evaluate_model_quality(vendor_id: str, key_id: str, model_id: str, *, profile="standard", repeats=1, case_ids=None,
                            progress=None, cancelled=None, job_id=None) -> dict:
+    model_id = str(model_id or '').strip()
+    scope = str(vendor_id), str(key_id), model_id
+    with _eval_lock:
+        if scope in _active_evaluations:
+            return {'error': 'A quality evaluation is already running for this model and key', 'model': model_id}
+        _active_evaluations.add(scope)
     try:
-        profile, repeats = quality_options({"profile": profile, "repeats": repeats})
+        return _evaluate_model_quality(vendor_id, key_id, model_id, profile=profile, repeats=repeats, case_ids=case_ids,
+                                       progress=progress, cancelled=cancelled, job_id=job_id)
+    finally:
+        with _eval_lock:
+            _active_evaluations.remove(scope)
+
+
+def _evaluate_model_quality(vendor_id, key_id, model_id, *, profile, repeats, case_ids, progress, cancelled, job_id):
+    try:
+        profile, repeats = quality_options({"profile": profile, "repeats": repeats, "case_ids": case_ids})
+        cases = select_cases(profile, case_ids)
     except ValueError as exc:
         return {"error": str(exc), "model": model_id}
-    vendor = get_vendor(vendor_id)
-    key = next(
-        (item for item in (vendor or {}).get("keys") or [] if str(item.get("id")) == str(key_id)),
-        None,
-    )
-    model_id = str(model_id or "").strip()
-    if not vendor or not key:
-        return {"error": "Vendor or key not found", "model": model_id}
-    if not model_is_verified_usable(key, model_id):
-        return {"error": "Model must pass a current health and endpoint check first", "model": model_id}
-
-    endpoints = effective_model_endpoints(vendor, key, model_id)
-    endpoint = next((item for item in ("anthropic_messages", "openai_chat", "openai_responses") if item in endpoints), "")
-    if not endpoint:
-        return {"error": "No verified endpoint available for quality evaluation", "model": model_id}
-
+    if model_guard.blocked(vendor_id, model_id):
+        return {'error': 'model_quarantined', 'model': model_id}
+    with _DATA_LOCK:
+        vendor = get_vendor(vendor_id)
+        key = next((item for item in (vendor or {}).get("keys") or []
+                    if str(item.get("id")) == str(key_id)), None)
+        if not vendor or not key or vendor.get("archived") or key.get("archived"):
+            return {"error": "Vendor or key not found", "model": model_id}
+        if not model_is_verified_usable(key, model_id):
+            return {"error": "Model must pass a current health and endpoint check first", "model": model_id}
+        endpoint = quality_endpoint(vendor, key, model_id)
+        if not endpoint:
+            return {"error": "No verified endpoint available for quality evaluation", "model": model_id}
+        snapshot = quality_regression.evaluation_snapshot(vendor, key, model_id)
+        vendor, key = dict(vendor), dict(key)
+        started_at = datetime.now(timezone.utc).isoformat()
     api_url = str(vendor.get("proxy_target") or vendor.get("api_url") or "")
+    settings = quality_request_settings(endpoint)
     previous_headers = get_extra_headers()
     set_extra_headers(vendor_headers(vendor))
     results = []
-    cases = select_cases(profile)
     started = time.monotonic()
     consecutive_errors = 0
     stop_reason = None
@@ -315,7 +504,11 @@ def evaluate_model_quality(vendor_id: str, key_id: str, model_id: str, *, profil
                 notify(phase="requesting", case_id=case["id"], repeat=repeat + 1)
                 request_started = time.monotonic()
                 try:
-                    response = _request_text(endpoint, api_url, str(key.get("api_key") or ""), model_id, case["prompt"])
+                    token = _quality_inspector.set(model_guard.Inspector(vendor_id, key_id, model_id, 'quality'))
+                    try:
+                        response = _request_text(endpoint, api_url, str(key.get("api_key") or ""), model_id, case["prompt"])
+                    finally:
+                        _quality_inspector.reset(token)
                     correct, reason = grade(case, response["text"])
                     # Never award a pass to an incomplete response, even if its prefix matches.
                     status = "truncated" if response["truncated"] else "passed" if correct else "failed"
@@ -354,14 +547,22 @@ def evaluate_model_quality(vendor_id: str, key_id: str, model_id: str, *, profil
                     sample.update(correct=correct and status == "passed", status=status,
                                   reason="output_truncated" if status == "truncated" else reason,
                                   answer=answer[:4096], answer_clipped=len(answer) > 4096)
+                except model_guard.Blocked as exc:
+                    stop_reason = exc.code
+                    sample.update(status='skipped', reason=stop_reason, attempts=0, latency_ms=0)
                 except Exception as exc:
                     kind = ("timeout" if isinstance(exc, requests.Timeout) else
                             exc.kind if isinstance(exc, QualityRequestError) else
                             "transport_error" if isinstance(exc, requests.RequestException) else "invalid_response_shape")
+                    if kind == 'model_quarantined' or kind.startswith('guard_'):
+                        stop_reason = kind
                     sample.update(status="error", reason=kind, error=kind,
                                   attempts=getattr(exc, "attempts", 1),
                                   http_status=getattr(exc, "status", None),
                                   latency_ms=int((time.monotonic() - request_started) * 1000))
+                    if isinstance(exc, QualityRequestError) and exc.request_trace:
+                        sample['request_trace'] = exc.request_trace
+                        sample['http_status'] = exc.request_trace[-1].get('http_status')
                 results.append(sample)
                 consecutive_errors = consecutive_errors + 1 if sample["status"] == "error" else 0
                 if sample.get("http_status") in (401, 403, 429):
@@ -424,7 +625,8 @@ def evaluate_model_quality(vendor_id: str, key_id: str, model_id: str, *, profil
         "score_kind": "category_macro_accuracy",
         "profile": profile,
         "repeats": repeats,
-        "suite_id": suite_id(profile, repeats),
+        "suite_id": suite_id(profile, repeats, cases=cases),
+        **({'case_ids': [case['id'] for case in cases]} if profile == 'center' else {}),
         "dimensions": dimensions,
         "status": "completed" if len(completed) == total_cases else "partial" if completed else "failed",
         "price": price,
@@ -454,35 +656,32 @@ def evaluate_model_quality(vendor_id: str, key_id: str, model_id: str, *, profil
                               for item in completed if item.get("fingerprint")}.values()),
         "identity_match": identity_match,
         "identity_coverage": round(identity_coverage_count / total_cases * 100, 1),
-        "settings": {"max_output_tokens": MAX_OUTPUT_TOKENS, "temperature": None if endpoint == "openai_responses" else 0,
-                     "timeout_seconds": QUALITY_REQUEST_TIMEOUT_SECONDS, "stream": False},
+        "settings": settings,
         "benchmark_version": BENCHMARK_VERSION,
+        "started_at": started_at,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "results": results,
     }
-    old_record = (key.get("quality_scores") or {}).get(model_id) or {}
+    record['direct_endpoint'] = official_vendor_info(vendor)['official']
+    record['identity_evidence'] = identity_evidence(model_id, record, fingerprint_index(get_vendors()))
     if job_id:
         record['job_id'] = job_id
-    history = old_record.get("history", [])
-    record["history"] = [dict(item) for item in history[-4:]] if isinstance(history, list) else []
-    if old_record.get("checked_at"):
-        record["history"].append({k: old_record.get(k) for k in (
-            "score", "status", "profile", "repeats", "suite_id", "benchmark_version", "checked_at",
-            "correct", "total", "reliability", "p50_latency_ms", "p95_latency_ms",
-            "estimated_cost_usd", "dimensions", "job_id")})
-    record["history"] = record["history"][-5:]
     if cancelled and cancelled():
         return {"error": "Evaluation cancelled", "status": "cancelled", "model": model_id,
                 "completed": len(results), "results": results}
     notify(phase="saving")
-    update_model_quality_score(vendor_id, key_id, model_id, record)
-    return {"vendor_id": vendor_id, "key_id": key_id, "model": model_id, **record}
+    saved = update_model_quality_score(vendor_id, key_id, model_id, record, snapshot)
+    if saved is None:
+        return {"error": "Evaluation target changed before saving", "model": model_id}
+    return {"vendor_id": vendor_id, "key_id": key_id, "model": model_id,
+            **quality_regression.public_report(saved)}
 
 
-def evaluate_key_quality(vendor_id: str, key_id: str, *, profile="quick", repeats=1,
+def evaluate_key_quality(vendor_id: str, key_id: str, *, profile="standard", repeats=1, case_ids=None,
                          progress=None, cancelled=None, job_id=None) -> dict:
     try:
-        profile, repeats = quality_options({"profile": profile, "repeats": repeats})
+        profile, repeats = quality_options({"profile": profile, "repeats": repeats, "case_ids": case_ids})
+        cases = select_cases(profile, case_ids)
     except ValueError as exc:
         return {"error": str(exc), "results": []}
     vendor = get_vendor(vendor_id)
@@ -492,9 +691,10 @@ def evaluate_key_quality(vendor_id: str, key_id: str, *, profile="quick", repeat
     )
     if not vendor or not key:
         return {"error": "Vendor or key not found", "results": []}
-    models = [mid for mid in list_model_ids(key) if model_is_verified_usable(key, mid)]
+    blocked = model_guard.blocked_scopes()
+    models = [mid for mid in list_model_ids(key) if model_guard.scope(vendor_id, mid) not in blocked and model_is_verified_usable(key, mid)]
     results = []
-    per_model = len(select_cases(profile)) * repeats
+    per_model = len(cases) * repeats
     for index, mid in enumerate(models):
         if cancelled and cancelled():
             return {"error": "Evaluation cancelled", "status": "cancelled", "results": results}
@@ -503,7 +703,7 @@ def evaluate_key_quality(vendor_id: str, key_id: str, *, profile="quick", repeat
                 progress({**event, "completed": index * per_model + event["completed"],
                           "total": len(models) * per_model, "model_index": index + 1,
                           "models_total": len(models)})
-        results.append(evaluate_model_quality(vendor_id, key_id, mid, profile=profile, repeats=repeats,
+        results.append(evaluate_model_quality(vendor_id, key_id, mid, profile=profile, repeats=repeats, case_ids=case_ids,
                                              progress=report, cancelled=cancelled, job_id=job_id))
     return {
         "vendor_id": vendor_id,
@@ -517,6 +717,7 @@ def evaluate_key_quality(vendor_id: str, key_id: str, *, profile="quick", repeat
 def list_quality_targets(*, include_official: bool = False) -> list[dict]:
     """One currently usable key per vendor+model, excluding official APIs by default."""
     targets = []
+    blocked = model_guard.blocked_scopes()
     for vendor in get_vendors():
         official = official_vendor_info(vendor)
         if official["official"] and not include_official:
@@ -524,7 +725,8 @@ def list_quality_targets(*, include_official: bool = False) -> list[dict]:
         selected = {}
         for key in vendor.get("keys") or []:
             for model_id in list_model_ids(key):
-                if model_id not in selected and model_is_verified_usable(key, model_id):
+                if (model_id not in selected and model_guard.scope(vendor.get('id'), model_id) not in blocked
+                        and quality_endpoint(vendor, key, model_id)):
                     selected[model_id] = key
         for model_id, key in selected.items():
             targets.append({
@@ -543,8 +745,12 @@ def get_quality_catalog(*, include_official: bool = False, compact: bool = False
     """List every known model with health, syncability and quality state."""
     from core.health_checker import get_all_health_status
     rows = []
+    alerts = []
     health = get_all_health_status()
-    for vendor in get_vendors():
+    vendors = get_vendors()
+    index = fingerprint_index(vendors)
+    blocked = model_guard.blocked_scopes()
+    for vendor in vendors:
         official = official_vendor_info(vendor)
         if official["official"] and not include_official:
             continue
@@ -556,17 +762,34 @@ def get_quality_catalog(*, include_official: bool = False, compact: bool = False
         seen = set()
         keys = vendor.get("keys") or []
         candidates = [(key, mid) for key in keys for mid in list_model_ids(key)]
+        regressions = {}
+        for key, model_id in candidates:
+            record = (key.get("quality_scores") or {}).get(model_id)
+            if not isinstance(record, dict) or 'regression' not in record:
+                continue
+            kid = str(key['id'])
+            report = saved_quality_report(vendor, key, model_id, record)
+            regressions[kid, model_id] = report
+            for drift in report['regressions']:
+                if drift["active"] or drift["status"] == "suspected":
+                    alerts.append({"vendor_id": str(vendor["id"]), "key_id": kid, "key_name": key.get("name") or "",
+                                   "vendor_name": vendor.get("name") or vendor.get("provider") or "Vendor",
+                                   "model": model_id, "regression": {k: v for k, v in drift.items() if k != 'events'}})
         candidates.sort(key=lambda pair: not model_is_verified_usable(pair[0], pair[1]))
         for key, model_id in candidates:
             if not model_id or model_id in seen:
                 continue
             seen.add(model_id)
             record = (key.get("quality_scores") or {}).get(model_id)
+            report = regressions.get((str(key['id']), model_id))
             summary = None
             if isinstance(record, dict):
-                summary = ({k: record[k] for k in ('suite_id','benchmark_version','status','profile','score','correct','total',
+                summary = ({k: record[k] for k in ('suite_id','case_ids','benchmark_version','status','profile','score','correct','total',
                                                     'checked_at','endpoint') if k in record} if compact else
-                           {k: v for k, v in record.items() if k != 'results'})
+                           {k: v for k, v in (report or quality_regression.public_report(record)).items() if k != 'results'})
+                if record.get('results') or record.get('response_models'):
+                    summary['identity_evidence'] = record.get('identity_evidence') or identity_evidence(model_id, record, index)
+            quarantined = model_guard.scope(vendor.get('id'), model_id) in blocked
             rows.append({
                 "vendor_id": str(vendor.get("id") or ""),
                 "vendor_name": vendor.get("name") or vendor.get("provider") or "Vendor",
@@ -575,11 +798,15 @@ def get_quality_catalog(*, include_official: bool = False, compact: bool = False
                 "model": model_id,
                 "official": official["official"],
                 "vendor_healthy": vendor_healthy,
-                "model_syncable": model_is_verified_usable(key, model_id),
+                "quarantined": quarantined,
+                "model_syncable": not quarantined and model_is_verified_usable(key, model_id),
                 "quality_checked": isinstance(record, dict) and record.get("benchmark_version") == BENCHMARK_VERSION and record.get("status") == "completed",
                 "quality": summary,
+                "regression": quality_regression.catalog_status(report.get('regression')) if report else None,
                 "price": get_model_price(model_id),
             })
     rows.sort(key=lambda item: (item["vendor_name"].lower(), item["model"].lower()))
+    alerts.sort(key=lambda item: (not item["regression"]["active"], item["vendor_name"].lower(), item["model"].lower()))
     return {"count": len(rows), "checked": sum(1 for row in rows if row["quality_checked"]),
-            "benchmark": benchmark_catalog(), "rows": rows}
+            "benchmark": benchmark_catalog(), "rows": rows,
+            "regression_policy": quality_regression.POLICY, "regression_alerts": alerts}
