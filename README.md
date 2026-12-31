@@ -5,6 +5,7 @@
 </p>
 
 <h1 align="center">AI Switch</h1>
+<p align="center"><a href="https://github.com/kingkate2009-droid/ai-switch/actions/workflows/ci.yml"><img src="https://github.com/kingkate2009-droid/ai-switch/actions/workflows/ci.yml/badge.svg?branch=main&amp;event=push" alt="CI (main)"></a></p>
 <p align="center"><strong>Your local control center for AI keys, coding tools and model routing.</strong></p>
 <p align="center">
   <a href="https://github.com/kingkate2009-droid/ai-switch/releases"><img alt="release" src="https://img.shields.io/github/v/release/kingkate2009-droid/ai-switch"></a>

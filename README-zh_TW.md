@@ -2,6 +2,8 @@
 
 # AI Switch
 
+[![CI (main)](https://github.com/kingkate2009-droid/ai-switch/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/kingkate2009-droid/ai-switch/actions/workflows/ci.yml)
+
 **本機 AI 控制台：統一管理 Key、連接程式開發工具、路由模型請求。**
 
 集中管理供應商與多把 API Key，檢測可用性，預覽設定後同步到相容的已安裝工具，或使用本機閘道的模型組合。內建對話、可觀測工作階段/背景工作及用量統計；供應商實報費用與本機估算分開顯示。

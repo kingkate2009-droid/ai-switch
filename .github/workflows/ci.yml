@@ -9,26 +9,110 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
+    name: Regression (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: macos-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.13"
+            full: true
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Enable browser, media and PDF integration tests
+        if: matrix.full
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+          python -m pip install 'playwright>=1.50,<2'
+          google-chrome --version
+          ffmpeg -version
+          pdfinfo -v
+      - name: Check installed dependencies
+        run: python -m pip check
+      - name: Run isolated regression and static checks
+        env:
+          PYTEST_ADDOPTS: -rs --junitxml=ci-results.xml
+        run: python scripts/check.py
+      - name: Report test counts and reject skips in the full environment
+        if: always() && hashFiles('ci-results.xml') != ''
+        shell: python
+        env:
+          FULL: ${{ matrix.full }}
+        run: |
+          import os
+          from xml.etree import ElementTree
 
+          cases = ElementTree.parse('ci-results.xml').findall('.//testcase')
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          summary = f'{len(cases)} tests, {skipped} skipped. See the regression step for skip reasons.'
+          print(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              print(summary, file=out)
+          if os.environ['FULL'] == 'true' and skipped:
+              raise SystemExit('Full coverage job requires zero skipped tests')
+      - name: Browser acceptance with local fixtures
+        if: matrix.full
+        run: |
+          python tests/check_inventory_browser.py
+          python tests/check_prompt_chat_browser.py
+
+  package:
+    name: Package startup (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
-
-      - name: Install dependencies
+          cache-dependency-path: requirements.txt
+      - name: Install and verify build dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
+          python -m pip install -r requirements.txt "pyinstaller>=6.0"
+          python -m pip check
+      - name: Build package (Unix)
+        if: runner.os != 'Windows'
+        run: bash scripts/build_package.sh
+      - name: Build package (Windows)
+        if: runner.os == 'Windows'
+        run: ./scripts/build_package.ps1
+      - name: Check package contents and start frozen server
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import sys
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Run isolated regression and static checks
-        run: python scripts/check.py
+          root, = (p for p in Path('dist/packages').glob('ai-switch-*') if p.is_dir())
+          binary = 'ai-switch.exe' if sys.platform == 'win32' else 'ai-switch'
+          subprocess.run([sys.executable, 'scripts/check_package.py', str(Path('dist') / binary),
+                          '--package-root', str(root)], check=True)

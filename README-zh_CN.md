@@ -2,6 +2,8 @@
 
 # AI Switch
 
+[![CI (main)](https://github.com/kingkate2009-droid/ai-switch/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/kingkate2009-droid/ai-switch/actions/workflows/ci.yml)
+
 **本地 AI 控制台：统一管理 Key、连接编程工具、路由模型请求。**
 
 集中管理供应商和多把 API Key，检测可用性，预览配置后同步到兼容的已安装工具；也可通过本网关的模型组合统一接入。在内置对话里测试模型，查看可观测会话/后台任务，区分供应商实报费用与本地估算。
