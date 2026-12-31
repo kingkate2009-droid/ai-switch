@@ -69,7 +69,7 @@ def main():
             assert requests.post(vendor['api_url']+'/chat/completions',headers={'Authorization':'Bearer private-2'},json={'messages':[{'content':'baseline'}]},timeout=5).status_code==403
             for engine in ('codex-cli','claude-code'): patch.setattr(backends.get(engine),'is_installed',lambda:True)
             patch.setenv('CLAUDE_CONFIG_DIR',str(Path.home()/'.claude'))
-            browser=pw.chromium.launch(headless=True,channel='chrome'); ctx=browser.new_context(permissions=['clipboard-read','clipboard-write']); page=ctx.new_page()
+            browser=pw.chromium.launch(headless=True,channel='chrome'); ctx=browser.new_context(locale='zh-CN', permissions=['clipboard-read','clipboard-write']); page=ctx.new_page()
             errors=[]
             def page_error(e):
                 errors.append(str(e)); print('Browser error:',str(e),flush=True)

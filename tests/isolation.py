@@ -30,3 +30,15 @@ os.environ["PYTHONPATH"] = os.pathsep.join((str(ROOT / "tests/child_guard"), str
 from network_guard import install
 
 install()
+
+
+def assert_output_file(path):
+    """Require a regular output file and owner-only permissions on POSIX.
+
+    Windows stat reports synthetic permission bits, not the file's ACL.
+    """
+    import stat
+    mode = path.lstat().st_mode
+    assert stat.S_ISREG(mode), path
+    if os.name == 'posix':
+        assert stat.S_IMODE(mode) == 0o600, path

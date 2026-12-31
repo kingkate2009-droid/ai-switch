@@ -55,10 +55,10 @@ jobs:
         run: python -m pip check
       - name: Run isolated regression and static checks
         env:
-          PYTEST_ADDOPTS: -rs --junitxml=ci-results.xml
+          PYTEST_ADDOPTS: -rsf --tb=short --junitxml=ci-results.xml
         run: python scripts/check.py
       - name: Report test counts and reject skips in the full environment
-        if: always() && hashFiles('ci-results.xml') != ''
+        if: always()
         shell: python
         env:
           FULL: ${{ matrix.full }}
@@ -114,5 +114,5 @@ jobs:
 
           root, = (p for p in Path('dist/packages').glob('ai-switch-*') if p.is_dir())
           binary = 'ai-switch.exe' if sys.platform == 'win32' else 'ai-switch'
-          subprocess.run([sys.executable, 'scripts/check_package.py', str(Path('dist') / binary),
+          subprocess.run([sys.executable, 'scripts/check_package.py', str(root / binary),
                           '--package-root', str(root)], check=True)

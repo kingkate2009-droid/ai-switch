@@ -76,7 +76,7 @@ def test_gateway_intent_privacy_editor(inventory):
                 browser = p.chromium.launch(channel='chrome', headless=True)
             except playwright.Error:
                 pytest.skip('Chrome unavailable')
-            page = browser.new_page()
+            page = browser.new_page(locale='zh-CN')
             origin = f'http://127.0.0.1:{server.server_port}'
             page.set_default_timeout(10000)
             page.add_init_script("localStorage.setItem('aiswitch_onboarding_skip','1')")

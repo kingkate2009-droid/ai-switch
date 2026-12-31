@@ -1,5 +1,5 @@
+from isolation import assert_output_file
 import json
-import stat
 
 import pytest
 
@@ -41,7 +41,8 @@ def test_zcode_sync_and_restore(profile, inventory, protocol, wire):
     adapter.reconcile()
     backup, = path.parent.glob('*.bak')
     assert json.loads(backup.read_text()) == initial
-    assert all(stat.S_IMODE(f.stat().st_mode) == 0o600 for f in (backup,path))
+    for output in (backup,path):
+        assert_output_file(output)
     inventory[0]['api_key'] = 'rotated'
     adapter.reconcile()
     assert 'rotated' in path.read_text() and 'fixture-downstream' not in path.read_text()

@@ -1,4 +1,5 @@
 """Schedules, image persistence and safety with isolated SQLite/local upstreams."""
+from isolation import assert_output_file
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -161,7 +162,7 @@ def test_local_http_generation_selected_key_headers_and_image_save(vendor, tmp_p
         path = Path(run['files'][0]['path'])
         assert path.parent == tmp_path and path.read_bytes() == raw
         if os.name != 'nt':
-            assert path.stat().st_mode & 0o777 == 0o600
+            assert_output_file(path)
         persisted = json.dumps(data.load_kv_payload(tasks.STORE, {}))
         assert 'local-test-secret' not in persisted and 'b64_json' not in persisted
         tasks.tick()

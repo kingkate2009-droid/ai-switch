@@ -117,7 +117,7 @@ class DeepSeekTuiAdapter(CodingModelsSync, BackendAdapter):
             import os, tempfile
             fd, temp_path = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
             try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                with os.fdopen(fd, 'w', encoding='utf-8', newline='') as handle:
                     handle.write(tomlkit.dumps(doc))
                     handle.flush()
                     os.fsync(handle.fileno())

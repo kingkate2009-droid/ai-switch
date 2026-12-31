@@ -515,7 +515,7 @@ def workflow_page(steps):
     try:
         with playwright.sync_playwright() as p:
             browser = _chrome(p)
-            page = browser.new_page(viewport={'width':1440, 'height':1000})
+            page = browser.new_page(locale='zh-CN', viewport={'width':1440, 'height':1000})
             page.set_default_timeout(10000)
             page.route('**/*', lambda r: r.continue_() if r.request.url.startswith(origin) else r.abort())
             page.add_init_script("localStorage.setItem('aiswitch_onboarding_skip','1')")

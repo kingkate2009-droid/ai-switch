@@ -1,6 +1,6 @@
+from isolation import assert_output_file
 import copy
 import json
-import stat
 
 import pytest
 
@@ -107,7 +107,8 @@ def test_goose_file_secret_rotation_and_restore(goose_target, inventory, monkeyp
     inventory[0]['api_key'] = 'rotated-secret'
     sync.apply(adapter, target)
     assert adapter._load_secrets() == {**secrets, provider['api_key_env']: 'rotated-secret'}
-    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in [*backups(), provider_file, adapter._secrets_path, adapter._config_path])
+    for output in [*backups(), provider_file, adapter._secrets_path, adapter._config_path]:
+        assert_output_file(output)
     active['extensions']['example']['enabled'] = True
     adapter._save_config(active)
     data.save_backend_config('goose', {'gateway_sync': {'mode': 'direct'}})
@@ -194,7 +195,8 @@ def test_cline_v1_store_lifecycle(inventory, tmp_path, monkeypatch):
     sync.apply(adapter, target)
     backup, = tmp_path.glob('*.bak')
     assert json.loads(backup.read_text()) == initial
-    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in (path, backup))
+    for output in (path, backup):
+        assert_output_file(output)
     doc['providers'][sync.PREFIX]['settings']['model'] = 'manual-edit'
     path.write_text(json.dumps(doc))
     direct = {'mode': 'direct'}
@@ -437,7 +439,8 @@ def test_native_files_backup_idempotence_and_restore(inventory, monkeypatch, tmp
     assert sent[0][0]['key']['api_key'] == 'private-1' and sent[0][1]['model'] == 'alpha'
     backups = list(tmp_path.glob('*.bak'))
     assert len(backups) == len(documents)
-    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in backups)
+    for output in backups:
+        assert_output_file(output)
     adapter.reconcile()
     assert len(list(tmp_path.glob('*.bak'))) == len(backups)
     # A member change behind a stable group name requires no tool configuration change.
@@ -737,7 +740,7 @@ def test_added_tools_restore_direct_fields_and_preserve_nested_edits(inventory, 
     assert 'rotated-secret' not in path.read_text()
     if name == 'hermes':
         assert adapter._env_path.read_text() == ''
-        assert stat.S_IMODE(adapter._env_path.stat().st_mode) == 0o600
+        assert_output_file(adapter._env_path)
 
 
 def test_copilot_gateway_preserves_user_models_and_restores_array_fields(inventory, monkeypatch, tmp_path):
@@ -786,7 +789,8 @@ def test_grok_gateway_config_uses_official_home_and_leaves_legacy_env_direct_syn
     assert config['models']['default'] == sync.PREFIX + '-' + row['id']
     assert config['model'][sync.PREFIX + '-' + row['id']]['api_key'] == 'downstream-secret'
     backups = list(tmp_path.glob('config.toml.aiswitch-*.bak'))
-    assert len(backups) == 1 and stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+    assert len(backups) == 1
+    assert_output_file(backups[0])
     sync.apply(adapter, {'mode': 'direct'})
     restored = sync._load_document(config_path)
     assert restored['models']['default'] == 'direct'

@@ -1,4 +1,5 @@
 """Text/report execution and edit delay, using isolated persistence only."""
+from isolation import assert_output_file
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -232,7 +233,8 @@ def test_text_real_http_failure_resume_skip_success_and_headers(vendor, tmp_path
         run = before['runs'][0]
         assert run['error'] == 'upstream_http_400' and not before['enabled']
         saved = Path(run['results'][0]['files'][0]['path']); stat = saved.stat()
-        assert saved.read_text() == '# 中文 result A' and stat.st_mode & 0o777 == 0o600
+        assert saved.read_text() == '# 中文 result A'
+        assert_output_file(saved)
         tasks.execute(tasks.claim_resume(task['id'], confirmed=True))
         after = tasks.task_detail(task['id'])['runs'][0]
         assert after['status'] == 'success' and after['id'] == run['id']

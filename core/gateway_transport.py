@@ -1,5 +1,4 @@
 """Request-scoped connection interruption, without buffering or replay workers."""
-import os
 import ipaddress
 import json
 import select
@@ -72,7 +71,15 @@ class RequestGuard:
         with self._lock:
             # Keep an independent descriptor: TLS detaches the original socket
             # while handshaking, but shutdown on this duplicate still wakes it.
-            self._sockets.append(socket.socket(sock.family, sock.type, sock.proto, fileno=os.dup(sock.fileno())))
+            # socket.dup uses Winsock on Windows. Duplicate the descriptor,
+            # not the SSLSocket object (SSLSocket.dup is unsupported).
+            fd = socket.dup(sock.fileno())
+            try:
+                guard_socket = socket.socket(sock.family, sock.type, sock.proto, fileno=fd)
+            except Exception:
+                socket.close(fd)
+                raise
+            self._sockets.append(guard_socket)
             if self.reason:
                 self._shutdown(sock)
         self.check()
@@ -89,7 +96,7 @@ class RequestGuard:
             return False
         try:
             ready, _, _ = select.select([self.client_socket], [], [], 0)
-            return bool(ready and self.client_socket.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b'')
+            return bool(ready and self.client_socket.recv(1, socket.MSG_PEEK | getattr(socket, 'MSG_DONTWAIT', 0)) == b'')
         except BlockingIOError:
             return False
         except (OSError, ValueError):

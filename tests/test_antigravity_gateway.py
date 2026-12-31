@@ -30,6 +30,16 @@ def agy(tmp_path, monkeypatch, inventory):
 
 def test_process_contract_rotation_revocation_and_restore(agy, inventory, monkeypatch):
     adapter, path, raw = agy
+    if os.name != 'posix':
+        # The launcher requires a separate POSIX profile. Validate rejection
+        # on Windows instead of attempting to exec a shebang script.
+        original = path.read_bytes()
+        with pytest.raises(ValueError, match='POSIX profile'):
+            adapter.reconcile()
+        with pytest.raises(ValueError):
+            launcher.launch()
+        assert path.read_bytes() == original
+        return
     original = json.loads(path.read_text())
     direct = adapter._settings_path
     direct.parent.mkdir(parents=True)
@@ -82,7 +92,7 @@ def test_no_partial_write_or_launch(agy, conflict, monkeypatch):
         path.symlink_to(source)
     if conflict == 'missing': path.unlink()
     if conflict in ('mode','occupied','edited'):
-        if conflict == 'edited': adapter.reconcile()
+        if conflict == 'edited' and os.name == 'posix': adapter.reconcile()
         doc = json.loads(path.read_text())
         if conflict == 'mode': doc['modelProvider'] = ''
         else: doc['customModelsConfig']['customModels'][launcher.MODEL_KEY] = {'modelName':'user'}

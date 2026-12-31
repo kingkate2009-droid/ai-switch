@@ -138,7 +138,7 @@ def main():
         with sync_playwright() as p:
             browser=p.chromium.launch(channel='chrome'); errors=[]
             for _ in range(3):
-                ctx=browser.new_context(); page=ctx.new_page(); page.route('**/*',local)
+                ctx=browser.new_context(locale='zh-CN'); page=ctx.new_page(); page.route('**/*',local)
                 page.on('pageerror',lambda e: errors.append(str(e)))
                 page.goto(origin); page.wait_for_function("document.querySelector('#statVendors').textContent === '654'")
                 page.wait_for_load_state('networkidle')
