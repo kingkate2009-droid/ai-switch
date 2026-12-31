@@ -142,7 +142,8 @@ def test_draft_integrity_and_paid_resume(tmp_path, steps, monkeypatch):
     failed = tasks.task_detail(ident)['runs'][0]
     assert failed['error'] == 'draft_unavailable' and not failed['results'][1]['request_started']
     assert calls == ['text','image']
-    path.write_text(draft)
+    # Restore the exact bytes: text mode would translate LF to CRLF on Windows.
+    path.write_bytes(draft.encode('utf-8'))
     changed = tasks.save({'steps':[steps[0],steps[2]]}, ident)
     with pytest.raises(tasks.TaskError, match='flow_changed'):
         tasks.claim_resume(ident, confirmed=True, revision=changed['updated_at'])
