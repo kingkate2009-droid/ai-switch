@@ -1,4 +1,5 @@
 """Read-only metadata adapters for locally installed coding clients."""
+from core.process_status import process_alive
 from datetime import datetime, timezone
 import json
 import os
@@ -60,9 +61,8 @@ def _opencode_live_statuses():
     try:
         service = json.loads(service_file.read_text(encoding='utf-8'))
         pid = int(service.get('pid') or 0)
-        if pid <= 0:
+        if not process_alive(pid):
             return {}
-        os.kill(pid, 0)
         url = str(service.get('url') or '').rstrip('/') + '/api/session/active'
         if not url.startswith('http://127.0.0.1:') and not url.startswith('http://localhost:'):
             return {}
@@ -101,9 +101,8 @@ def send_native_instruction(session_id, text, *, opener=urllib.request.urlopen):
     try:
         service = json.loads(service_file.read_text(encoding='utf-8'))
         pid = int(service.get('pid') or 0)
-        if pid <= 0:
+        if not process_alive(pid):
             raise OSError('service_not_running')
-        os.kill(pid, 0)
         base = str(service.get('url') or '').rstrip('/')
         if not (base.startswith('http://127.0.0.1:') or base.startswith('http://localhost:')):
             raise OSError('invalid_service_address')

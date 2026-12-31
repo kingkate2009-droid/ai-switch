@@ -247,3 +247,17 @@ def test_monitoring_engines_api_covers_registered_engines(monkeypatch):
     assert {item['id'] for item in response.json['items']} == set(registered)
     assert all(item['sessions'] == 0 for item in response.json['items'])
     assert all(item['session_observation'] in {'native', 'unavailable'} for item in response.json['items'])
+
+
+def test_process_probe_never_signals_windows_console(monkeypatch):
+    import os
+    from core.process_status import process_alive
+
+    def unexpected_signal(*args):
+        raise AssertionError('Windows probes must not send console signals')
+
+    if os.name == 'nt':
+        monkeypatch.setattr(os, 'kill', unexpected_signal)
+    assert process_alive(os.getpid())
+    assert not process_alive(0)
+    assert not process_alive(-1)

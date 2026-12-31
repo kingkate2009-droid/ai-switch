@@ -3,6 +3,7 @@
 Claim before sending. Only opted-in workflows may try one explicit fallback.
 No credentials or signed output URLs are persisted in this store.
 """
+from core.process_status import process_alive as _owner_alive
 import base64
 import copy
 import hashlib
@@ -1171,31 +1172,6 @@ def resume_now(ident, confirmed=False, uncertain_action=None, expected_target=No
     return {k: v for k, v in claimed[1].items() if k not in ('owner_pid', 'resume_config')}
 
 
-def _owner_alive(pid):
-    try:
-        if os.name != 'nt':
-            os.kill(pid, 0)
-            return True
-        # os.kill(pid, 0) can terminate a Windows process; use a query handle.
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        handle = kernel.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return ctypes.get_last_error() != 87  # Only dead PID is proof of interruption.
-        try:
-            exit_code = wintypes.DWORD()
-            return not kernel.GetExitCodeProcess(handle, ctypes.byref(exit_code)) or exit_code.value == 259
-        finally:
-            kernel.CloseHandle(handle)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # Cannot prove dead: preserve the lock.
 
 
 def recover():

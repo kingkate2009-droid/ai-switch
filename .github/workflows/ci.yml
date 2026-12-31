@@ -31,13 +31,13 @@ jobs:
             python: "3.13"
             full: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: requirements*.txt
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - name: Install dependencies
@@ -46,7 +46,7 @@ jobs:
         if: matrix.full
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils
+          sudo apt-get install -y --no-install-recommends ffmpeg poppler-utils poppler-data fonts-noto-cjk
           python -m pip install 'playwright>=1.50,<2'
           google-chrome --version
           ffmpeg -version
@@ -89,8 +89,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
